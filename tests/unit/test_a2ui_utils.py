@@ -1,0 +1,139 @@
+"""Unit tests for the A2UI helpers that make agent output render in adk web."""
+
+import json
+
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+
+from app.a2ui_utils import (
+    _FALLBACK_TEXT,
+    _IMAGE_NOTE,
+    _extract_a2ui_messages,
+    _iter_json_values,
+    _sanitize_image_components,
+    _surface_is_renderable,
+    a2ui_callback,
+)
+
+BEGIN = {"beginRendering": {"surfaceId": "s1", "root": "card"}}
+UPDATE = {
+    "surfaceUpdate": {
+        "surfaceId": "s1",
+        "components": [
+            {"id": "card", "component": {"Card": {"child": "col"}}},
+            {
+                "id": "col",
+                "component": {"Column": {"children": {"explicitList": ["title"]}}},
+            },
+            {
+                "id": "title",
+                "component": {"Text": {"text": {"literalString": "Bills"}}},
+            },
+        ],
+    }
+}
+
+
+def _response(text: str) -> LlmResponse:
+    return LlmResponse(
+        content=types.Content(role="model", parts=[types.Part(text=text)])
+    )
+
+
+def test_iter_json_values_splits_concatenated_objects() -> None:
+    values = list(_iter_json_values('{"a": 1} junk {"b": 2}[3]'))
+    assert values == [{"a": 1}, {"b": 2}, [3]]
+
+
+def test_iter_json_values_keeps_valid_prefix_of_broken_input() -> None:
+    values = list(_iter_json_values('{"a": 1}{"b": ]'))
+    assert values == [{"a": 1}]
+
+
+def test_extract_handles_fences_tags_and_envelopes() -> None:
+    wrapped = json.dumps({"kind": "data", "data": UPDATE})
+    text = (
+        "```json\n"
+        f"[{json.dumps(BEGIN)}]<a2a_datapart_json>{wrapped}</a2a_datapart_json>"
+        "\n```"
+    )
+
+    messages = _extract_a2ui_messages(text)
+
+    assert messages == [BEGIN, UPDATE]
+
+
+def test_extract_ignores_non_a2ui_json() -> None:
+    assert _extract_a2ui_messages('{"hello": "world"}') == []
+
+
+def test_sanitize_replaces_unfetchable_image_but_keeps_https() -> None:
+    messages = [
+        {
+            "surfaceUpdate": {
+                "components": [
+                    {
+                        "id": "bad",
+                        "component": {
+                            "Image": {"url": {"literalString": "receipt_1.png"}}
+                        },
+                    },
+                    {
+                        "id": "good",
+                        "component": {
+                            "Image": {
+                                "url": {"literalString": "https://example.com/a.png"}
+                            }
+                        },
+                    },
+                ]
+            }
+        }
+    ]
+
+    _sanitize_image_components(messages)
+
+    bad, good = messages[0]["surfaceUpdate"]["components"]
+    assert bad["id"] == "bad"
+    assert bad["component"]["Text"]["text"]["literalString"] == _IMAGE_NOTE
+    assert "Image" in good["component"]
+
+
+def test_complete_surface_is_renderable() -> None:
+    assert _surface_is_renderable([BEGIN, UPDATE]) is True
+
+
+def test_lone_begin_rendering_is_not_renderable() -> None:
+    assert _surface_is_renderable([BEGIN]) is False
+
+
+def test_dangling_child_reference_is_not_renderable() -> None:
+    broken = json.loads(json.dumps(UPDATE))
+    broken["surfaceUpdate"]["components"].pop()  # drop "title", still referenced
+    assert _surface_is_renderable([BEGIN, broken]) is False
+
+
+def test_data_model_update_is_always_renderable() -> None:
+    assert _surface_is_renderable([{"dataModelUpdate": {"contents": []}}]) is True
+
+
+def test_callback_leaves_plain_prose_alone() -> None:
+    assert a2ui_callback(None, _response("Your bill is due Friday.")) is None
+
+
+def test_callback_wraps_valid_a2ui_for_adk_web() -> None:
+    result = a2ui_callback(None, _response(json.dumps([BEGIN, UPDATE])))
+
+    assert result is not None
+    assert result.custom_metadata == {"a2a:response": "true"}
+    assert len(result.content.parts) == 2
+    blob = result.content.parts[0].inline_data
+    assert blob.mime_type == "text/plain"
+    assert blob.data.startswith(b"<a2a_datapart_json>")
+
+
+def test_callback_falls_back_to_text_for_blank_surface() -> None:
+    result = a2ui_callback(None, _response(json.dumps([BEGIN])))
+
+    assert result is not None
+    assert result.content.parts[0].text == _FALLBACK_TEXT

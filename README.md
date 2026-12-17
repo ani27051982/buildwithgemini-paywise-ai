@@ -1,5 +1,6 @@
 # 💳 PayWise AI — Smart Expense, Subscription & Payment Assistant
 
+[![CI](https://github.com/ani27051982/buildwithgemini-paywise-ai/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ani27051982/buildwithgemini-paywise-ai/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11%20to%203.13-3776AB?logo=python&logoColor=white)
 ![Google ADK](https://img.shields.io/badge/Google%20ADK-Agents-4285F4?logo=google&logoColor=white)
 ![Gemini](https://img.shields.io/badge/Gemini-Flash-8E75B2?logo=googlegemini&logoColor=white)
