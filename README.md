@@ -1,5 +1,17 @@
 # 💳 PayWise AI — Smart Expense, Subscription & Payment Assistant
 
+![Python](https://img.shields.io/badge/Python-3.11%20to%203.13-3776AB?logo=python&logoColor=white)
+![Google ADK](https://img.shields.io/badge/Google%20ADK-Agents-4285F4?logo=google&logoColor=white)
+![Gemini](https://img.shields.io/badge/Gemini-Flash-8E75B2?logo=googlegemini&logoColor=white)
+![Vertex AI](https://img.shields.io/badge/Vertex%20AI-Memory%20Bank-4285F4?logo=googlecloud&logoColor=white)
+![Cloud Firestore](https://img.shields.io/badge/Cloud%20Firestore-Database-FFCA28?logo=firebase&logoColor=black)
+![Google Maps](https://img.shields.io/badge/Google%20Maps-Places%20%C2%B7%20Geocoding-4285F4?logo=googlemaps&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Proxy-009688?logo=fastapi&logoColor=white)
+![Cloud Run](https://img.shields.io/badge/Cloud%20Run-Deploy-4285F4?logo=googlecloud&logoColor=white)
+![Terraform](https://img.shields.io/badge/Terraform-Google%20Cloud-844FBA?logo=terraform&logoColor=white)
+![Pytest](https://img.shields.io/badge/Pytest-Automated%20Testing-0A9EDC?logo=pytest&logoColor=white)
+![Hackathon](https://img.shields.io/badge/Hackathon-Build%20with%20Gemini-blue)
+
 A conversational AI assistant built with Google's **Agent Development Kit (ADK)** that helps individuals and small business owners track expenses, manage recurring subscriptions, locate nearby financial services, and generate payment receipts and motion summary graphics.
 
 ![PayWise AI Demo](demo.gif)
