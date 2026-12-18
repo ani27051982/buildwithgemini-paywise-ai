@@ -137,3 +137,70 @@ def test_callback_falls_back_to_text_for_blank_surface() -> None:
 
     assert result is not None
     assert result.content.parts[0].text == _FALLBACK_TEXT
+
+
+def test_iter_json_values_ignores_trailing_junk() -> None:
+    assert list(_iter_json_values('{"a": 1} trailing words')) == [{"a": 1}]
+
+
+def test_extract_handles_unterminated_fence_and_skips_scalars() -> None:
+    text = "```\n" + json.dumps([1, "x", BEGIN])
+
+    assert _extract_a2ui_messages(text) == [BEGIN]
+
+
+def test_sanitize_skips_non_component_entries() -> None:
+    messages = [
+        {"beginRendering": {}},
+        {"surfaceUpdate": "not-a-dict"},
+        {
+            "surfaceUpdate": {
+                "components": [
+                    "junk",
+                    {"id": "t", "component": "not-a-dict"},
+                    {"id": "txt", "component": {"Text": {}}},
+                    {"id": "img", "component": {"Image": "bad"}},
+                ]
+            }
+        },
+    ]
+
+    _sanitize_image_components(messages)
+
+    comps = messages[2]["surfaceUpdate"]["components"]
+    assert comps[0] == "junk"
+    assert comps[1] == {"id": "t", "component": "not-a-dict"}
+    assert comps[2] == {"id": "txt", "component": {"Text": {}}}
+    assert comps[3]["component"]["Text"]["text"]["literalString"] == _IMAGE_NOTE
+
+
+def test_renderability_ignores_malformed_components() -> None:
+    update = {
+        "surfaceUpdate": {
+            "components": [
+                "junk",
+                {"id": "card", "component": "not-a-dict"},
+                {"component": {"Card": "not-a-dict", "Column": {"children": "x"}}},
+            ]
+        }
+    }
+
+    assert _surface_is_renderable([BEGIN, update]) is True
+
+
+def test_root_pointing_at_missing_component_is_not_renderable() -> None:
+    begin = {"beginRendering": {"surfaceId": "s1", "root": "missing"}}
+
+    assert _surface_is_renderable([begin, UPDATE]) is False
+
+
+def test_callback_ignores_empty_responses_and_blank_parts() -> None:
+    assert a2ui_callback(None, LlmResponse()) is None
+
+    response = LlmResponse(
+        content=types.Content(
+            role="model",
+            parts=[types.Part(text="   "), types.Part(text='{"beginRendering": ]')],
+        )
+    )
+    assert a2ui_callback(None, response) is None

@@ -30,6 +30,7 @@ dev = [
     "pytest>=9.0.2,<10.0.0",
     "pytest-asyncio>=1.0.0,<2.0.0",
     "nest-asyncio>=1.6.0,<2.0.0",
+    "pytest-cov>=6.0.0,<8.0.0",
 ]
 
 [project.optional-dependencies]
@@ -102,3 +103,7 @@ asyncio_default_fixture_loop_scope = "session"
 packages = ["app","frontend"]
 
 
+
+[tool.coverage.run]
+source = ["app", "frontend", "scripts"]
+include_namespace_packages = true

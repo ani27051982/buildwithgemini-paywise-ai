@@ -225,3 +225,7 @@ service-account*.json
 *.webm
 py_packages/
 
+
+# Coverage output (CI only)
+coverage-web/
+.coverage-badges/
