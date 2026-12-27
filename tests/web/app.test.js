@@ -47,6 +47,7 @@ const comp = (id, component) => ({ id, component });
 describe("PayWise chat UI", () => {
   beforeEach(async () => {
     globalThis.fetch = vi.fn();
+    sessionStorage.clear();
     await startChat();
   });
 
@@ -76,7 +77,10 @@ describe("PayWise chat UI", () => {
     expect(fetch).toHaveBeenCalledWith("/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: "show bills" }),
+      body: JSON.stringify({
+        message: "show bills",
+        user_id: sessionStorage.getItem("paywise-conversation"),
+      }),
     });
 
     release(reply({ parts: [{ kind: "text", text: "You have 2 bills." }, { text: "Untyped part" }] }));
@@ -85,6 +89,35 @@ describe("PayWise chat UI", () => {
 
     expect(agent.textContent).toBe("You have 2 bills.\nUntyped part");
     expect(agent.classList.contains("rich")).toBe(false);
+  });
+
+  it("sends one random conversation ID per tab, also after a reload", async () => {
+    const sentId = () => JSON.parse(fetch.mock.calls.at(-1)[1].body).user_id;
+    const ok = () => reply({ parts: [{ kind: "text", text: "ok" }] });
+
+    await send("one", ok());
+    const first = sentId();
+    await startChat(); // reload of the same tab
+    await send("two", ok());
+    expect(sentId()).toBe(first);
+
+    sessionStorage.clear(); // another visitor
+    await startChat();
+    await send("three", ok());
+
+    expect(first).toMatch(/^[0-9a-f]{32}$/);
+    expect(sentId()).toMatch(/^[0-9a-f]{32}$/);
+    expect(sentId()).not.toBe(first);
+  });
+
+  it("asks for what each example button says", async () => {
+    const calls = [...document.querySelectorAll(".example-chip")].map((b) => [
+      b.textContent,
+      b.getAttribute("onclick"),
+    ]);
+
+    expect(calls[0][0]).toContain("pending invoices");
+    expect(calls[0][1]).toContain("pending invoices");
   });
 
   it("renders an A2UI card with every supported component", async () => {

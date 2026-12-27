@@ -50,6 +50,7 @@ variable "app_sa_roles" {
     "roles/logging.logWriter",
     "roles/cloudtrace.agent",
     "roles/storage.admin",
+    "roles/datastore.user",
     "roles/serviceusage.serviceUsageConsumer",
   ]
 }

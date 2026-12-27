@@ -13,12 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import base64
 import datetime
 import json
+import logging
 import os
 import urllib.parse
 import urllib.request
+import uuid
+from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
 from a2ui.basic_catalog.provider import BasicCatalog
@@ -45,9 +49,45 @@ AGENT_ENGINE_RESOURCE_NAME = (
 
 os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
 
+logger = logging.getLogger(__name__)
+
+# ISO 4217 currencies whose smallest unit is not 1/100. All others use 2 decimals.
+_NO_CENTS = frozenset(
+    "BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF".split()
+)
+_THREE_DECIMALS = frozenset("BHD IQD JOD KWD LYD OMR TND".split())
+
 
 def _get_firestore_client() -> firestore.Client:
     return firestore.Client(project=PROJECT_ID)
+
+
+def _invoice_id_error(invoice_id: str) -> str:
+    """Returns why an invoice ID can't be a Firestore document ID, or "" if it can.
+
+    A "/" would address a nested collection: the invoice would be saved where
+    list_invoices never finds it, or the call would raise.
+    """
+    if not invoice_id.strip() or "/" in invoice_id:
+        return f"Invalid invoice ID '{invoice_id}': it must not be empty or contain '/' (use '-' instead)."
+    return ""
+
+
+def _currency_decimals(currency: str) -> int:
+    if currency in _NO_CENTS:
+        return 0
+    return 3 if currency in _THREE_DECIMALS else 2
+
+
+def _round_money(amount: Decimal, currency: str) -> Decimal:
+    """Rounds to the currency's smallest unit, halves up."""
+    return amount.quantize(Decimal(1).scaleb(-_currency_decimals(currency)), ROUND_HALF_UP)
+
+
+def _new_media_filename(prefix: str, ext: str) -> str:
+    """Unique, unguessable name: the bucket is public and shared by all users."""
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"{prefix}_{timestamp}_{uuid.uuid4().hex}.{ext}"
 
 
 def list_invoices(status: str = "", category: str = "") -> str:
@@ -81,6 +121,8 @@ def get_invoice(invoice_id: str) -> str:
     Returns:
         A JSON string with the invoice details or an error message if not found.
     """
+    if error := _invoice_id_error(invoice_id):
+        return error
     db = _get_firestore_client()
     doc_ref = db.collection("invoices").document(invoice_id)
     doc = doc_ref.get()
@@ -91,42 +133,74 @@ def get_invoice(invoice_id: str) -> str:
 
 def create_or_update_invoice(
     invoice_id: str,
-    vendor: str,
-    amount: float,
-    status: str = "pending",
-    category: str = "General",
-    description: str = "",
-    recurring: bool = False,
-    due_date: str = "",
+    vendor: str | None = None,
+    amount: float | None = None,
+    status: str | None = None,
+    category: str | None = None,
+    description: str | None = None,
+    recurring: bool | None = None,
+    due_date: str | None = None,
 ) -> str:
-    """Creates or updates an invoice in the Firestore database.
+    """Creates an invoice in the Firestore database, or updates an existing one.
+
+    When the invoice already exists, only the fields you pass are changed; all
+    others keep their stored value. A new invoice needs at least vendor and amount.
 
     Args:
         invoice_id: Unique invoice ID (e.g. 'inv_105').
-        vendor: Vendor name (e.g. 'Acme Corp').
-        amount: Invoice amount as a float (e.g. 150.00).
-        status: Payment status ('pending' or 'paid').
-        category: Category (e.g. 'Subscription', 'Software', 'Infrastructure', 'Supplies').
+        vendor: Vendor name (e.g. 'Acme Corp'). Required for a new invoice.
+        amount: Invoice amount as a float (e.g. 150.00). Required for a new invoice.
+        status: Payment status ('pending' or 'paid'). New invoices default to 'pending'.
+        category: Category (e.g. 'Subscription', 'Software', 'Infrastructure', 'Supplies'). New invoices default to 'General'.
         description: Short description of the invoice.
         recurring: True if this is a recurring subscription charge.
         due_date: Due date string (YYYY-MM-DD).
 
     Returns:
-        A success message confirming creation or update.
+        A success message confirming creation or update, or an error message.
     """
-    db = _get_firestore_client()
-    invoice_data = {
-        "id": invoice_id,
+    if error := _invoice_id_error(invoice_id):
+        return error
+    if status is not None:
+        status = status.lower()
+        if status not in ("pending", "paid"):
+            return f"Invalid status '{status}': use 'pending' or 'paid'."
+
+    given = {
         "vendor": vendor,
         "amount": amount,
-        "status": status.lower(),
+        "status": status,
         "category": category,
         "description": description,
         "recurring": recurring,
         "due_date": due_date,
     }
-    db.collection("invoices").document(invoice_id).set(invoice_data)
-    return f"Successfully saved invoice {invoice_id} for {vendor} (${amount})."
+    changes = {field: value for field, value in given.items() if value is not None}
+
+    db = _get_firestore_client()
+    doc_ref = db.collection("invoices").document(invoice_id)
+    doc = doc_ref.get()
+    if doc.exists:
+        if not changes:
+            return f"Nothing to change on invoice {invoice_id}."
+        doc_ref.update(changes)
+        invoice_data = {**doc.to_dict(), **changes}
+    else:
+        if vendor is None or amount is None:
+            return f"Invoice {invoice_id} does not exist yet: a new invoice needs a vendor and an amount."
+        invoice_data = {
+            "id": invoice_id,
+            "status": "pending",
+            "category": "General",
+            "description": "",
+            "recurring": False,
+            "due_date": "",
+            **changes,
+        }
+        doc_ref.set(invoice_data)
+
+    saved_amount = float(invoice_data.get("amount") or 0)
+    return f"Successfully saved invoice {invoice_id} for {invoice_data.get('vendor', 'Unknown')} (${saved_amount:.2f})."
 
 
 def pay_invoice(invoice_id: str) -> str:
@@ -138,6 +212,8 @@ def pay_invoice(invoice_id: str) -> str:
     Returns:
         A confirmation message if paid, or an error if not found.
     """
+    if error := _invoice_id_error(invoice_id):
+        return error
     db = _get_firestore_client()
     doc_ref = db.collection("invoices").document(invoice_id)
     doc = doc_ref.get()
@@ -162,19 +238,19 @@ def analyze_subscriptions(threshold: float = 20.0) -> str:
 
     subscriptions = []
     flagged = []
-    total_spend = 0.0
+    total_spend = Decimal(0)  # exact cents, no float drift
 
     for doc in docs:
         data = doc.to_dict()
         subscriptions.append(data)
         amount = float(data.get("amount", 0.0))
-        total_spend += amount
+        total_spend += Decimal(str(amount))
         if amount > threshold:
             flagged.append(data)
 
     summary = {
         "active_subscription_count": len(subscriptions),
-        "total_monthly_spend": total_spend,
+        "total_monthly_spend": float(total_spend),
         "threshold_usd": threshold,
         "flagged_subscriptions_over_threshold": flagged,
         "all_subscriptions": subscriptions,
@@ -183,7 +259,7 @@ def analyze_subscriptions(threshold: float = 20.0) -> str:
 
 
 def convert_currency(amount: float, from_currency: str = "USD", to_currency: str = "EUR") -> str:
-    """Converts an amount from one fiat currency to another using real-time open exchange rates.
+    """Converts an amount from one fiat currency to another using ExchangeRate-API's open rates, which are updated once a day.
 
     Args:
         amount: The monetary amount to convert (e.g. 100.0).
@@ -195,6 +271,9 @@ def convert_currency(amount: float, from_currency: str = "USD", to_currency: str
     """
     from_curr = from_currency.upper().strip()
     to_curr = to_currency.upper().strip()
+    for code in (from_curr, to_curr):
+        if not (len(code) == 3 and code.isascii() and code.isalpha()):
+            return f"Invalid currency code '{code}': use a 3-letter code such as USD."
     url = f"https://open.er-api.com/v6/latest/{from_curr}"
 
     try:
@@ -209,10 +288,15 @@ def convert_currency(amount: float, from_currency: str = "USD", to_currency: str
         if to_curr not in rates:
             return f"Currency {to_curr} not found in available exchange rates."
 
-        rate = float(rates[to_curr])
-        converted = round(amount * rate, 2)
+        rate = rates[to_curr]
+        exact_amount = Decimal(str(amount))
+        converted = _round_money(exact_amount * Decimal(str(rate)), to_curr)
+        # Show the amount as given: rounded only when that doesn't change it.
+        shown_amount = _round_money(exact_amount, from_curr)
+        if shown_amount != exact_amount:
+            shown_amount = exact_amount
         return (
-            f"{amount:.2f} {from_curr} = {converted:.2f} {to_curr} "
+            f"{shown_amount:f} {from_curr} = {converted:f} {to_curr} "
             f"(Exchange rate: 1 {from_curr} = {rate} {to_curr})"
         )
     except Exception as e:
@@ -337,7 +421,9 @@ async def generate_payment_receipt_image(description: str, tool_context: ToolCon
     prompt = f"Generate a clean, high-quality professional digital payment receipt graphic for: {description}"
 
     try:
-        response = client.models.generate_content(
+        # In a thread: the call takes seconds and would block all other chats.
+        response = await asyncio.to_thread(
+            client.models.generate_content,
             model="gemini-3.1-flash-lite-image",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -356,8 +442,7 @@ async def generate_payment_receipt_image(description: str, tool_context: ToolCon
 
         mime_type = image_part.inline_data.mime_type or "image/png"
         ext = "png" if "png" in mime_type else "jpg"
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"receipt_{timestamp}.{ext}"
+        filename = _new_media_filename("receipt", ext)
 
         # 1. Save artifact to Playground's Artifacts panel via ToolContext
         await tool_context.save_artifact(filename, image_part)
@@ -367,7 +452,9 @@ async def generate_payment_receipt_image(description: str, tool_context: ToolCon
         storage_client = storage.Client(project=PROJECT_ID)
         bucket = storage_client.bucket(BUCKET_NAME)
         blob = bucket.blob(filename)
-        blob.upload_from_string(image_bytes, content_type=mime_type)
+        await asyncio.to_thread(
+            blob.upload_from_string, image_bytes, content_type=mime_type
+        )
 
         public_url = f"https://storage.googleapis.com/{BUCKET_NAME}/{filename}"
         return f"Successfully generated receipt image! Public URL: {public_url}"
@@ -388,7 +475,9 @@ async def generate_payment_summary_video(description: str, tool_context: ToolCon
     prompt = f"A short video motion graphic for PayWise AI: {description}"
 
     try:
-        interaction = client.interactions.create(
+        # In a thread: the call can take minutes and would block all other chats.
+        interaction = await asyncio.to_thread(
+            client.interactions.create,
             model="gemini-omni-flash-preview",
             input=prompt,
         )
@@ -403,8 +492,7 @@ async def generate_payment_summary_video(description: str, tool_context: ToolCon
             video_bytes = data
 
         mime_type = getattr(interaction.output_video, "mime_type", None) or "video/mp4"
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"payment_summary_{timestamp}.mp4"
+        filename = _new_media_filename("payment_summary", "mp4")
 
         # 1. Save artifact to Playground's Artifacts panel via ToolContext
         video_part = types.Part.from_bytes(data=video_bytes, mime_type=mime_type)
@@ -414,7 +502,9 @@ async def generate_payment_summary_video(description: str, tool_context: ToolCon
         storage_client = storage.Client(project=PROJECT_ID)
         bucket = storage_client.bucket(BUCKET_NAME)
         blob = bucket.blob(filename)
-        blob.upload_from_string(video_bytes, content_type=mime_type)
+        await asyncio.to_thread(
+            blob.upload_from_string, video_bytes, content_type=mime_type
+        )
 
         public_url = f"https://storage.googleapis.com/{BUCKET_NAME}/{filename}"
         return f"Successfully generated payment summary video! Public URL: {public_url}"
@@ -440,7 +530,7 @@ def get_current_time(query: str) -> str:
     """Simulates getting the current time for a city.
 
     Args:
-        city: The name of the city to get the current time for.
+        query: The name of the city to get the current time for.
 
     Returns:
         A string with the current time information.
@@ -456,8 +546,15 @@ def get_current_time(query: str) -> str:
 
 
 async def generate_memories_callback(callback_context: CallbackContext):
-    """Write turn context to Memory Bank after each turn."""
-    await callback_context.add_session_to_memory()
+    """Write turn context to Memory Bank after each turn.
+
+    The turn's work (such as a paid invoice) is already done here, so a Memory
+    Bank failure is logged and never replaces the user's answer with an error.
+    """
+    try:
+        await callback_context.add_session_to_memory()
+    except Exception:
+        logger.warning("Could not save the session to memory", exc_info=True)
     return None
 
 
@@ -490,7 +587,7 @@ instruction = schema_manager.generate_system_prompt(
         "Output ONLY the raw A2UI JSON array — no prose, and never wrap it in "
         "<a2a_datapart_json> tags or 'kind'/'data'/'metadata' objects. "
         "You have access to a Firestore database of invoices and subscriptions via tools: list_invoices, get_invoice, create_or_update_invoice, pay_invoice, analyze_subscriptions. "
-        "You also have access to live foreign exchange rates via convert_currency, geocoding via geocode_address, nearby place search via find_nearby_places, and receipt image generation via generate_payment_receipt_image. "
+        "You also have access to daily foreign exchange rates via convert_currency, geocoding via geocode_address, nearby place search via find_nearby_places, and receipt image generation via generate_payment_receipt_image. "
         "You have Agent Platform Python code execution enabled via AgentEngineSandboxCodeExecutor to safely run Python scripts and perform complex calculations or data analysis. "
         "You remember user allergies, health/dietary restrictions, payment preferences, and personal facts across sessions. "
         "Whenever a user states an allergy, restriction, or preference, confirm that you have remembered it and respect it in future interactions. "

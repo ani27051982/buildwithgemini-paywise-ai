@@ -240,7 +240,7 @@ def test_telemetry_enabled_with_bucket_and_content_capture(telemetry_env, caplog
     assert os.environ["OTEL_INSTRUMENTATION_GENAI_UPLOAD_BASE_PATH"] == (
         "gs://logs/completions"
     )
-    assert "Prompt-response logging enabled" in caplog.text
+    assert "full prompts and responses are uploaded to the logs bucket" in caplog.text
 
 
 def test_agent_engine_telemetry_is_a_noop_when_disabled(telemetry_env):
@@ -373,10 +373,18 @@ class FakeAdkApp:
 
     instances: ClassVar[list] = []
 
-    def __init__(self, *, app, session_service_builder, artifact_service_builder):
+    def __init__(
+        self,
+        *,
+        app,
+        session_service_builder,
+        artifact_service_builder,
+        memory_service_builder=None,
+    ):
         self.app = app
         self.session_service_builder = session_service_builder
         self.artifact_service_builder = artifact_service_builder
+        self.memory_service_builder = memory_service_builder
         self.set_up_calls = 0
         FakeAdkApp.instances.append(self)
 
@@ -434,6 +442,7 @@ def test_sync_reasoning_engine_call(engine_client):
     assert runtime.app is adk_app
     assert runtime.session_service_builder is services.get_session_service
     assert runtime.artifact_service_builder is services.get_artifact_service
+    assert runtime.memory_service_builder is services.get_memory_service
     assert runtime.set_up_calls == 1
 
 

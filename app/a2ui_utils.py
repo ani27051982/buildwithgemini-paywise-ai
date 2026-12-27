@@ -225,35 +225,48 @@ def a2ui_callback(
     if not llm_response.content or not llm_response.content.parts:
         return None
 
+    # While streaming, a chunk holds only a piece of the JSON. Wait for the full text.
+    if llm_response.partial:
+        return None
+
+    new_parts: list[types.Part] = []
+    messages: list[dict] = []
+    a2ui_at = 0
     for part in llm_response.content.parts:
-        text = (part.text or "").strip()
-        if not text:
-            continue
+        text = "" if part.thought else (part.text or "").strip()
         # Cheap gate: only touch parts that look like A2UI, leave prose alone.
-        if not any(k in text for k in _A2UI_KEYS):
-            continue
-
-        messages = _extract_a2ui_messages(text)
-        if not messages:
-            continue
-
-        # Turn un-fetchable <Image> URLs into a text note (no broken-image icons).
-        _sanitize_image_components(messages)
-
-        if not _surface_is_renderable(messages):
-            # We recognized A2UI but couldn't recover a renderable surface — the
-            # model emitted invalid JSON, a missing surface body, or an undefined
-            # root/child reference. Return clean text instead of a blank card.
-            return LlmResponse(
-                content=types.Content(
-                    role="model", parts=[types.Part(text=_FALLBACK_TEXT)]
-                )
-            )
-
-        new_parts = [_wrap_a2ui_part(m) for m in messages]
-        return LlmResponse(
-            content=types.Content(role="model", parts=new_parts),
-            custom_metadata={"a2a:response": "true"},
+        found = (
+            _extract_a2ui_messages(text) if any(k in text for k in _A2UI_KEYS) else []
         )
+        if not found:
+            # Keep everything else, above all function calls: dropping one would
+            # show the card while the tool (e.g. pay_invoice) never runs.
+            new_parts.append(part)
+            continue
+        if not messages:
+            a2ui_at = len(new_parts)
+        messages.extend(found)
 
-    return None
+    if not messages:
+        return None
+
+    # Turn un-fetchable <Image> URLs into a text note (no broken-image icons).
+    _sanitize_image_components(messages)
+
+    metadata = dict(llm_response.custom_metadata or {})
+    if _surface_is_renderable(messages):
+        a2ui_parts = [_wrap_a2ui_part(m) for m in messages]
+        metadata["a2a:response"] = "true"
+    else:
+        # We recognized A2UI but couldn't recover a renderable surface — the
+        # model emitted invalid JSON, a missing surface body, or an undefined
+        # root/child reference. Return clean text instead of a blank card.
+        a2ui_parts = [types.Part(text=_FALLBACK_TEXT)]
+    new_parts[a2ui_at:a2ui_at] = a2ui_parts
+
+    return llm_response.model_copy(
+        update={
+            "content": types.Content(role="model", parts=new_parts),
+            "custom_metadata": metadata or None,
+        }
+    )

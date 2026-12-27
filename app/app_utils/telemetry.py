@@ -28,7 +28,7 @@ def setup_telemetry() -> str | None:
     )
     if bucket and capture_content != "false":
         logging.info(
-            "Prompt-response logging enabled - mode: NO_CONTENT (metadata only, no prompts/responses)"
+            "Prompt-response logging enabled - full prompts and responses are uploaded to the logs bucket; traces and logs hold only references to them (mode: NO_CONTENT)"
         )
         os.environ["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"] = "NO_CONTENT"
         os.environ.setdefault("OTEL_INSTRUMENTATION_GENAI_UPLOAD_FORMAT", "jsonl")

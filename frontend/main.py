@@ -26,6 +26,7 @@ Run:
 
 import os
 import uuid
+from collections import OrderedDict
 
 import google.auth
 import google.auth.transport.requests
@@ -38,6 +39,7 @@ from a2a.types import (
     Part,
     Role,
     TaskArtifactUpdateEvent,
+    TaskState,
     TextPart,
     TransportProtocol,
 )
@@ -96,8 +98,10 @@ async def _json_errors(request: Request, exc: Exception):
     )
 
 
-# Reuse ONE A2A context per user so the agent remembers the conversation.
-_contexts: dict[str, str] = {}
+# Reuse ONE A2A context per chat page so the agent remembers the conversation,
+# keyed by the random ID the page sends as user_id. The oldest entries are dropped at the limit.
+_MAX_CONTEXTS = 10_000
+_contexts: OrderedDict[str, str] = OrderedDict()
 # Cache the agent card after the first fetch.
 _card: AgentCard | None = None
 
@@ -144,7 +148,9 @@ def _extract_parts(parts: list) -> list[dict]:
 async def chat(req: Request):
     body = await req.json()
     message = body.get("message", "")
-    user_id = body.get("user_id") or "web-user"
+    # Without an ID the message starts a conversation of its own. It must never
+    # join a shared one: callers would read and steer each other's chats.
+    user_id = body.get("user_id")
     parts: list[dict] = []
 
     async with httpx.AsyncClient(headers=_auth_headers(), timeout=120) as client:
@@ -164,7 +170,7 @@ async def chat(req: Request):
             message_id=str(uuid.uuid4()),
             role=Role.user,
             parts=[Part(root=TextPart(text=message))],
-            context_id=_contexts.get(user_id),
+            context_id=_contexts.get(user_id) if user_id else None,
         )
 
         last_task = None
@@ -175,8 +181,11 @@ async def chat(req: Request):
             task, update = event
             if task is not None:
                 last_task = task
-                if getattr(task, "context_id", None):
+                if user_id and getattr(task, "context_id", None):
                     _contexts[user_id] = task.context_id
+                    _contexts.move_to_end(user_id)
+                    if len(_contexts) > _MAX_CONTEXTS:
+                        _contexts.popitem(last=False)
             if isinstance(update, TaskArtifactUpdateEvent):
                 got_artifact_update = True
                 parts.extend(_extract_parts(update.artifact.parts))
@@ -185,6 +194,13 @@ async def chat(req: Request):
         if not got_artifact_update and last_task is not None:
             for artifact in getattr(last_task, "artifacts", None) or []:
                 parts.extend(_extract_parts(artifact.parts))
+
+    if not parts and last_task is not None:
+        status = last_task.status
+        if status.state == TaskState.failed:
+            reason = _extract_parts(status.message.parts) if status.message else []
+            parts = [{"kind": "text", "text": "The agent could not finish this:"}]
+            parts += reason or [{"kind": "text", "text": "no reason was given."}]
 
     if not parts:
         # The turn produced no text or UI (e.g. the agent only ran tools, or a

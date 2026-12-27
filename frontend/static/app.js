@@ -2,6 +2,17 @@ const log = document.getElementById("log");
 const form = document.getElementById("form");
 const input = document.getElementById("input");
 
+// Random ID that ties this tab's messages to one conversation. The proxy keeps
+// the conversation under it, so it must not be guessable.
+function loadConversationId() {
+  const saved = sessionStorage.getItem("paywise-conversation");
+  if (saved) return saved;
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+  sessionStorage.setItem("paywise-conversation", id);
+  return id;
+}
+const conversationId = loadConversationId();
+
 function sendExample(promptText) {
   input.value = promptText;
   form.dispatchEvent(new Event('submit', { cancelable: true }));
@@ -144,7 +155,7 @@ form.addEventListener("submit", async (ev) => {
   input.value = "";
   const b = bubble("agent"); b.textContent = "…";
   try {
-    const res = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text }) });
+    const res = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text, user_id: conversationId }) });
     // Read as text first, then parse. If the proxy ever returns a non-JSON error
     // page (e.g. a plain "Internal Server Error"), show that body instead of a
     // cryptic "Unexpected token" JSON error.

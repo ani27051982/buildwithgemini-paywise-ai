@@ -194,6 +194,55 @@ def test_root_pointing_at_missing_component_is_not_renderable() -> None:
     assert _surface_is_renderable([begin, UPDATE]) is False
 
 
+def test_callback_keeps_function_calls_and_prose_next_to_a_card() -> None:
+    call = types.Part(
+        function_call=types.FunctionCall(
+            name="pay_invoice", args={"invoice_id": "inv_101"}
+        )
+    )
+    response = LlmResponse(
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(text="Paying it now."),
+                types.Part(text=json.dumps([BEGIN])),
+                types.Part(text=json.dumps([UPDATE])),
+                call,
+            ],
+        ),
+        custom_metadata={"trace": "t1"},
+    )
+
+    result = a2ui_callback(None, response)
+
+    # Without the call, the card would show but the invoice would never be paid.
+    prose, begin, update, kept_call = result.content.parts
+    assert prose.text == "Paying it now."
+    assert b"beginRendering" in begin.inline_data.data
+    assert b"surfaceUpdate" in update.inline_data.data
+    assert kept_call is call
+    assert result.custom_metadata == {"trace": "t1", "a2a:response": "true"}
+
+
+def test_callback_keeps_function_calls_next_to_the_fallback() -> None:
+    call = types.Part(function_call=types.FunctionCall(name="pay_invoice", args={}))
+    response = _response(json.dumps([BEGIN]))
+    response.content.parts.append(call)
+
+    result = a2ui_callback(None, response)
+
+    assert result.content.parts[0].text == _FALLBACK_TEXT
+    assert result.content.parts[1] is call
+
+
+def test_callback_waits_for_the_full_text_while_streaming() -> None:
+    chunk = _response(json.dumps(BEGIN))
+    chunk.partial = True
+
+    # A lone first chunk is not a broken card: no "couldn't render" message yet.
+    assert a2ui_callback(None, chunk) is None
+
+
 def test_callback_ignores_empty_responses_and_blank_parts() -> None:
     assert a2ui_callback(None, LlmResponse()) is None
 

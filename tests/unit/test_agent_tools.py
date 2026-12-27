@@ -2,6 +2,7 @@
 
 import base64
 import json
+import threading
 import urllib.request
 from types import SimpleNamespace
 from typing import ClassVar
@@ -101,7 +102,7 @@ def test_create_or_update_invoice_stores_normalised_data(db):
         due_date="2026-10-05",
     )
 
-    assert message == "Successfully saved invoice inv_200 for Designify ($15.0)."
+    assert message == "Successfully saved invoice inv_200 for Designify ($15.00)."
     assert db.collections["invoices"]["inv_200"] == {
         "id": "inv_200",
         "vendor": "Designify",
@@ -121,6 +122,52 @@ def test_create_invoice_defaults(db):
     assert stored["status"] == "pending"
     assert stored["category"] == "General"
     assert stored["recurring"] is False
+
+
+def test_updating_an_invoice_changes_only_the_given_fields(db):
+    before = dict(db.collections["invoices"]["inv_103"], recurring=True)
+    db.collections["invoices"]["inv_103"] = dict(before)
+
+    message = agent.create_or_update_invoice("inv_103", amount=90)
+
+    assert message == (
+        "Successfully saved invoice inv_103 for Office Supplies Co ($90.00)."
+    )
+    # A paid invoice stays paid, and a recurring one stays in the analysis.
+    assert db.collections["invoices"]["inv_103"] == {**before, "amount": 90}
+
+
+def test_update_without_changes_and_incomplete_new_invoice(db):
+    before = json.dumps(db.collections)
+
+    assert agent.create_or_update_invoice("inv_101") == (
+        "Nothing to change on invoice inv_101."
+    )
+    assert agent.create_or_update_invoice("inv_900", vendor="Acme") == (
+        "Invoice inv_900 does not exist yet: a new invoice needs a vendor and an amount."
+    )
+    assert json.dumps(db.collections) == before
+
+
+def test_unknown_status_is_refused(db):
+    # list_invoices only looks for "pending" and "paid": any other value hides it.
+    assert agent.create_or_update_invoice("inv_101", status="Overdue") == (
+        "Invalid status 'overdue': use 'pending' or 'paid'."
+    )
+    assert db.collections["invoices"]["inv_101"]["status"] == "pending"
+
+
+@pytest.mark.parametrize("bad_id", ["INV/2026/01", "INV/01", "", " "])
+def test_ids_that_are_not_one_firestore_document_are_refused(db, bad_id):
+    expected = (
+        f"Invalid invoice ID '{bad_id}': it must not be empty or contain '/' "
+        "(use '-' instead)."
+    )
+
+    assert agent.create_or_update_invoice(bad_id, "Acme", 5.0) == expected
+    assert agent.get_invoice(bad_id) == expected
+    assert agent.pay_invoice(bad_id) == expected
+    assert len(db.collections["invoices"]) == 3
 
 
 def test_pay_invoice_marks_it_paid(db):
@@ -149,6 +196,16 @@ def test_analyze_subscriptions_flags_items_over_threshold(db):
         "inv_101"
     ]
     assert {s["id"] for s in summary["all_subscriptions"]} == {"inv_101", "inv_102"}
+
+
+def test_analyze_subscriptions_adds_cents_exactly(db):
+    db.collections["invoices"] = {
+        str(i): {"id": str(i), "recurring": True, "amount": 0.1} for i in range(3)
+    }
+
+    summary = json.loads(agent.analyze_subscriptions())
+
+    assert summary["total_monthly_spend"] == 0.3  # floats give 0.30000000000000004
 
 
 def test_analyze_subscriptions_treats_missing_amount_as_zero(db):
@@ -188,6 +245,33 @@ def test_convert_currency_success(http):
     assert req.full_url == "https://open.er-api.com/v6/latest/USD"
     assert req.get_header("User-agent") == "PayWiseAI/1.0"
     assert timeout == 5
+
+
+@pytest.mark.parametrize(
+    ("amount", "source", "target", "rate", "expected"),
+    [
+        (10, "USD", "JPY", 149.327, "10.00 USD = 1493 JPY"),
+        (1, "USD", "KWD", 0.30745, "1.00 USD = 0.307 KWD"),
+        (1500, "JPY", "USD", 0.0067, "1500 JPY = 10.05 USD"),
+        # round(2.675, 2) gives 2.67, because the float is just under 2.675.
+        (2.675, "EUR", "USD", 1, "2.675 EUR = 2.68 USD"),
+    ],
+)
+def test_convert_currency_rounds_to_the_smallest_unit(
+    http, amount, source, target, rate, expected
+):
+    http.payload = {"result": "success", "rates": {target: rate}}
+
+    result = agent.convert_currency(amount, source, target)
+
+    assert result.split(" (")[0] == expected
+
+
+def test_convert_currency_refuses_codes_that_change_the_url(http):
+    assert agent.convert_currency(1, "USD/../x", "EUR") == (
+        "Invalid currency code 'USD/../X': use a 3-letter code such as USD."
+    )
+    assert http.requests == []
 
 
 def test_convert_currency_api_error(http):
@@ -420,6 +504,49 @@ async def test_receipt_image_is_saved_and_uploaded(media):
 
 
 @pytest.mark.asyncio
+async def test_two_receipts_in_the_same_second_get_different_files(media, monkeypatch):
+    class FrozenClock(agent.datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1)
+
+    monkeypatch.setattr(agent.datetime, "datetime", FrozenClock)
+    media.response = _image_response(
+        SimpleNamespace(inline_data=SimpleNamespace(mime_type="image/png", data=b"P"))
+    )
+    media.interaction = SimpleNamespace(output_video=SimpleNamespace(data=b"V"))
+    ctx = FakeToolContext()
+
+    for make in (
+        agent.generate_payment_receipt_image,
+        agent.generate_payment_summary_video,
+    ):
+        await make("for Alice", ctx)
+        await make("for Bob", ctx)
+
+    assert len({name for name, _ in ctx.artifacts}) == 4
+
+
+@pytest.mark.asyncio
+async def test_media_generation_does_not_block_other_chats(media, monkeypatch):
+    main_thread = threading.get_ident()
+    threads = []
+
+    def slow_call(self, **kwargs):
+        threads.append(threading.get_ident())
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(media, "_generate_content", slow_call)
+    monkeypatch.setattr(media, "_create_interaction", slow_call)
+
+    await agent.generate_payment_receipt_image("x", FakeToolContext())
+    await agent.generate_payment_summary_video("x", FakeToolContext())
+
+    assert len(threads) == 2
+    assert main_thread not in threads
+
+
+@pytest.mark.asyncio
 async def test_receipt_image_jpeg_and_default_mime(media):
     jpeg = SimpleNamespace(
         inline_data=SimpleNamespace(mime_type="image/jpeg", data=b"J")
@@ -530,6 +657,17 @@ async def test_memories_callback_saves_the_session():
 
     assert await agent.generate_memories_callback(ctx) is None
     assert calls == ["saved"]
+
+
+@pytest.mark.asyncio
+async def test_memory_failure_does_not_lose_the_answer(caplog):
+    async def add_session_to_memory():
+        raise RuntimeError("403 from Memory Bank")
+
+    ctx = SimpleNamespace(add_session_to_memory=add_session_to_memory)
+
+    assert await agent.generate_memories_callback(ctx) is None
+    assert "Could not save the session to memory" in caplog.text
 
 
 def test_root_agent_registers_every_tool():

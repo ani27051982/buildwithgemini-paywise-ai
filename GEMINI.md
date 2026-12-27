@@ -21,7 +21,7 @@ Implement agent logic in `app/`. Use `agents-cli playground` for interactive tes
 Start with 1-2 eval cases, run `agents-cli eval generate`, then `agents-cli eval grade`, iterate by making changes and rerunning both commands until satisfied. Expect 5-10+ iterations. Once you have a baseline, reach for `agents-cli eval compare` (regression diffs), `agents-cli eval analyze` (cluster failure modes), and `agents-cli eval optimize` (auto-tune prompts). See the **Evaluation Guide** for metrics, dataset schema, LLM-as-judge config, and common gotchas.
 
 ### Phase 4: Pre-Deployment Tests
-Run `uv run pytest tests/unit tests/integration`. Fix issues until all tests pass.
+Run `uv run pytest tests/unit tests/integration` and `npm test`. The integration tests call the real model and need Google Cloud credentials; CI runs only `tests/unit` and the chat UI tests. Fix issues until all tests pass.
 
 ### Phase 5: Deploy to Dev
 **Requires explicit human approval.** Run `agents-cli deploy` only after user confirms. See the **Deployment Guide** for details.
@@ -34,7 +34,7 @@ Ask the user: Option A (simple single-project) or Option B (full CI/CD pipeline 
 | Command | Purpose |
 |---------|---------|
 | `agents-cli playground` | Interactive local testing |
-| `uv run pytest tests/unit tests/integration` | Run unit and integration tests |
+| `uv run pytest tests/unit tests/integration` | Run unit and integration tests (integration needs Google Cloud credentials) |
 | `agents-cli eval dataset synthesize` | Synthesize multi-turn eval scenarios for your agent |
 | `agents-cli eval generate` | Run agent on eval dataset, produce traces |
 | `agents-cli eval grade` | Run agent evaluations on the traces |

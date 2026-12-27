@@ -12,7 +12,9 @@ from a2a.types import (
     DataPart,
     FilePart,
     FileWithUri,
+    Message,
     Part,
+    Role,
     Task,
     TaskArtifactUpdateEvent,
     TaskState,
@@ -72,11 +74,11 @@ def a2ui(data, mime="application/json+a2ui"):
     return Part(root=DataPart(data=data, metadata={"mimeType": mime}))
 
 
-def make_task(context_id="ctx-1", artifacts=None):
+def make_task(context_id="ctx-1", artifacts=None, status=None):
     return Task(
         id="task-1",
         context_id=context_id,
-        status=TaskStatus(state=TaskState.completed),
+        status=status or TaskStatus(state=TaskState.completed),
         artifacts=artifacts,
     )
 
@@ -226,6 +228,43 @@ def test_chat_falls_back_to_final_task_artifacts(proxy, chat):
 
     assert response.json() == {"parts": [{"kind": "text", "text": "Paid inv_101."}]}
     assert "web-user" not in proxy._contexts
+
+
+def test_messages_without_an_id_never_share_a_conversation(proxy, chat):
+    first_visitor = [(make_task("ctx-first"), artifact_event([text("My salary...")]))]
+
+    chat(first_visitor, {"message": "remember my salary"})
+    chat([], {"message": "what did I tell you?"})
+
+    assert FakeFactory.clients[1].sent[0].context_id is None
+    assert proxy._contexts == {}
+
+
+def test_oldest_conversations_are_dropped_at_the_limit(proxy, chat, monkeypatch):
+    monkeypatch.setattr(proxy, "_MAX_CONTEXTS", 2)
+
+    for user in ("a", "b", "a", "c"):
+        chat([(make_task(f"ctx-{user}"), None)], {"message": "hi", "user_id": user})
+
+    assert list(proxy._contexts) == ["a", "c"]
+
+
+def test_a_failed_turn_shows_the_reason(proxy, chat):
+    reason = Message(
+        message_id="m", role=Role.agent, parts=[text("429 quota exceeded")]
+    )
+
+    def failed(message):
+        return make_task(status=TaskStatus(state=TaskState.failed, message=message))
+
+    with_reason = chat([(failed(reason), None)], {"message": "hi"}).json()
+    without = chat([(failed(None), None)], {"message": "hi"}).json()
+
+    assert [p["text"] for p in with_reason["parts"]] == [
+        "The agent could not finish this:",
+        "429 quota exceeded",
+    ]
+    assert without["parts"][1]["text"] == "no reason was given."
 
 
 def test_chat_without_a_reply(proxy, chat):

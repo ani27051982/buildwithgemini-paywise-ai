@@ -148,7 +148,7 @@ dedup_within_trace AS (
 
 -- Stage 2: Deduplicate across traces within a conversation
 -- Input files contain full conversation history, so earlier messages repeat in later traces.
--- For inputs: keep only the latest trace's copy of each message.
+-- For inputs: keep only the earliest trace's copy of each message.
 -- For outputs: each trace has a unique response, so keep all.
 dedup_across_traces AS (
   SELECT
