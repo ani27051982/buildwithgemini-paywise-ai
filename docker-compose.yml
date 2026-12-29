@@ -1,0 +1,179 @@
+# PayWise with sign-in on your own computer, without a Google account:
+#
+#   docker compose up --build
+#   open http://localhost:8080
+#
+# Sign in as ada or ben, who each have invoices of their own, or as nora, who isn't a member.
+# Their password is TEST_PASSWORD below. The passwords and keys in this file are local
+# development values, not secrets.
+#
+# Four parts are stand-ins: a scripted model for Gemini (it knows a few sentences), Google's own
+# emulator for Firestore, a small server for Cloud Storage, and lists in memory for Memory Bank
+# and the sessions. The gateway, Keycloak, Redis, the page and the agent are the real thing.
+#
+# Only the gateway (8080), Keycloak (8082) and the receipts (4443) have an address, and only on
+# this computer.
+#
+# Author: Animesh Kumar Dubey
+name: paywise
+
+x-sign-in: &sign-in
+  # Tokens name Keycloak as the browser does; the servers read its keys over the network of Compose.
+  OIDC_ISSUER_URI: http://localhost:8082/realms/paywise
+  OIDC_JWKS_URI: http://keycloak:8080/realms/paywise/protocol/openid-connect/certs
+  OIDC_AUDIENCE: paywise-api
+
+x-storage: &storage
+  STORAGE_EMULATOR_HOST: http://storage:4443
+  RECEIPTS_BUCKET: paywise-receipts
+
+services:
+  # Signs people in, keeps their tokens out of the browser, limits each caller, and sends
+  # everything on to the page's server, which nobody else can reach.
+  gateway:
+    build: ./sign-in/gateway
+    image: paywise-gateway:local
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      GATEWAY_NAME: paywise-gateway
+      PUBLIC_URL: http://localhost:8080
+      OIDC_ISSUER_URI: http://localhost:8082/realms/paywise
+      OIDC_INTERNAL_ISSUER_URI: http://keycloak:8080/realms/paywise
+      OIDC_AUDIENCE: paywise-api
+      OIDC_CLIENT_SECRET: local-gateway-secret
+      # Everybody can read this key here, so the gateway refuses it on a public address.
+      SESSION_KEYS: bG9jYWwtZGV2ZWxvcG1lbnQtb25seS1rZXktMzItYi4=
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PREFIX: paywise
+      API_URL: http://page:8080
+      SCREENS_URL: http://page:8080
+      API_PATHS: /api/me,/api/chat,/api/receipts/*
+      # Each message costs. A person can send 10 at once and then one every 6 seconds.
+      UPLOAD_PATHS: /api/chat
+      UPLOAD_SIZE: 64KB
+      LIMIT_UPLOAD_RATE: 1
+      LIMIT_UPLOAD_BURST: 60
+      LIMIT_UPLOAD_COST: 6
+      # The agent may take two minutes, for a video for example.
+      UPLOAD_TIMEOUT_MS: "125000"
+      UPLOAD_BREAKER_TIMEOUT: 126s
+      MAX_CONCURRENT_UPLOADS: 50
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+    depends_on:
+      keycloak:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      page:
+        condition: service_healthy
+
+  # Who may sign in. Its admin pages are on http://localhost:8082 (admin / admin).
+  keycloak:
+    image: keycloak/keycloak:26.8.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_HOSTNAME: http://localhost:8082
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      TEST_PASSWORD: ${TEST_PASSWORD:-paywise-local}
+      GATEWAY_SECRET: local-gateway-secret
+      DEMO_ROBOT_SECRET: local-demo-robot-secret
+    volumes:
+      - ./sign-in/realm-local.json:/opt/keycloak/data/import/paywise.json:ro
+    ports:
+      - "127.0.0.1:8082:8080"
+    healthcheck:
+      # The image has no curl; bash can open the port itself.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # The chat page and the small server behind it.
+  page:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    image: paywise-page:local
+    environment:
+      <<: [*sign-in, *storage]
+      AGENT_URL: http://agent:8080/a2a/app
+      # A receipt opens from here, in the browser.
+      RECEIPTS_LOCAL_URL: http://localhost:4443
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      agent:
+        condition: service_healthy
+      bucket:
+        condition: service_completed_successfully
+
+  agent:
+    build: .
+    image: paywise-agent:local
+    environment:
+      <<: [*sign-in, *storage]
+      PAYWISE_OFFLINE: "true"
+      PAYWISE_PROJECT: paywise-local
+      FIRESTORE_EMULATOR_HOST: firestore:8085
+      SAMPLE_INVOICES: "true"
+      MEMORY_SERVICE_URI: "memory://"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+    depends_on:
+      firestore:
+        condition: service_healthy
+
+  firestore:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators
+    command: ["gcloud", "emulators", "firestore", "start", "--host-port=0.0.0.0:8085"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8085/"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  storage:
+    image: fsouza/fake-gcs-server:1.56.1
+    command: ["-scheme", "http", "-port", "4443", "-backend", "memory", "-public-host", "localhost:4443"]
+    ports:
+      - "127.0.0.1:4443:4443"
+
+  # The bucket for the receipts, once.
+  bucket:
+    image: paywise-page:local
+    pull_policy: never
+    command:
+      - python
+      - -c
+      - |
+        import os
+        from google.cloud import storage
+        client, name = storage.Client(project="paywise-local"), os.environ["RECEIPTS_BUCKET"]
+        client.lookup_bucket(name) or client.create_bucket(name)
+    environment: *storage
+    restart: on-failure:10
+    depends_on:
+      - storage

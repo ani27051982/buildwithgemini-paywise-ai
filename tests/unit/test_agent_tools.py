@@ -8,9 +8,12 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from google.adk.tools import FunctionTool
 from google.genai import types
 
-from app import agent
+from app import agent, receipts
+from app.invoices import FirestoreInvoices
+from frontend.receipts import NAME
 from tests.unit.fakes import (
     FakeFirestore,
     FakeHTTPResponse,
@@ -46,53 +49,57 @@ INVOICES = [
 ]
 
 
+ADA, BOB = FakeToolContext("ada"), FakeToolContext("bob")
+
+
+class Database(FakeFirestore):
+    def of(self, person: str) -> dict[str, dict]:
+        """One person's invoices, by their IDs."""
+        start = f"users/{person}/invoices/"
+        return {
+            path.removeprefix(start): invoice
+            for path, invoice in self.docs.items()
+            if path.startswith(start)
+        }
+
+
 @pytest.fixture
 def db(monkeypatch):
-    fake = FakeFirestore(INVOICES)
-    monkeypatch.setattr(agent, "_get_firestore_client", lambda: fake)
+    fake = Database({f"users/ada/invoices/{i['id']}": dict(i) for i in INVOICES})
+    monkeypatch.setattr(agent, "invoices", lambda project: FirestoreInvoices(fake))
     return fake
 
 
-# --- Firestore tools -------------------------------------------------------
-
-
-def test_firestore_client_uses_the_pinned_project(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        agent.firestore, "Client", lambda project: calls.append(project) or "client"
-    )
-
-    assert agent._get_firestore_client() == "client"
-    assert calls == [agent.PROJECT_ID]
+# --- Invoice tools ---------------------------------------------------------
 
 
 def test_list_invoices_returns_all_invoices(db):
-    result = json.loads(agent.list_invoices())
+    result = json.loads(agent.list_invoices(ADA))
 
     assert [i["id"] for i in result] == ["inv_101", "inv_102", "inv_103"]
-    assert db.collection_names == ["invoices"]
 
 
 def test_list_invoices_filters_by_status_case_insensitively(db):
-    result = json.loads(agent.list_invoices(status="PAID"))
+    result = json.loads(agent.list_invoices(ADA, status="PAID"))
 
     assert [i["id"] for i in result] == ["inv_103"]
 
 
 def test_list_invoices_filters_by_category_and_status(db):
-    result = json.loads(agent.list_invoices(status="pending", category="Software"))
+    result = json.loads(agent.list_invoices(ADA, status="pending", category="Software"))
 
     assert [i["vendor"] for i in result] == ["Acme Corp"]
 
 
 def test_get_invoice_found_and_missing(db):
-    assert json.loads(agent.get_invoice("inv_102"))["vendor"] == "CloudHost Inc"
-    assert agent.get_invoice("inv_999") == "Invoice inv_999 not found."
+    assert json.loads(agent.get_invoice("inv_102", ADA))["vendor"] == "CloudHost Inc"
+    assert agent.get_invoice("inv_999", ADA) == "Invoice inv_999 not found."
 
 
 def test_create_or_update_invoice_stores_normalised_data(db):
     message = agent.create_or_update_invoice(
         "inv_200",
+        ADA,
         "Designify",
         15.0,
         status="PENDING",
@@ -103,7 +110,7 @@ def test_create_or_update_invoice_stores_normalised_data(db):
     )
 
     assert message == "Successfully saved invoice inv_200 for Designify ($15.00)."
-    assert db.collections["invoices"]["inv_200"] == {
+    assert db.of("ada")["inv_200"] == {
         "id": "inv_200",
         "vendor": "Designify",
         "amount": 15.0,
@@ -116,45 +123,45 @@ def test_create_or_update_invoice_stores_normalised_data(db):
 
 
 def test_create_invoice_defaults(db):
-    agent.create_or_update_invoice("inv_201", "Paper Co", 9.5)
+    agent.create_or_update_invoice("inv_201", ADA, "Paper Co", 9.5)
 
-    stored = db.collections["invoices"]["inv_201"]
+    stored = db.of("ada")["inv_201"]
     assert stored["status"] == "pending"
     assert stored["category"] == "General"
     assert stored["recurring"] is False
 
 
 def test_updating_an_invoice_changes_only_the_given_fields(db):
-    before = dict(db.collections["invoices"]["inv_103"], recurring=True)
-    db.collections["invoices"]["inv_103"] = dict(before)
+    before = dict(db.of("ada")["inv_103"], recurring=True)
+    db.docs["users/ada/invoices/inv_103"] = dict(before)
 
-    message = agent.create_or_update_invoice("inv_103", amount=90)
+    message = agent.create_or_update_invoice("inv_103", ADA, amount=90)
 
     assert message == (
         "Successfully saved invoice inv_103 for Office Supplies Co ($90.00)."
     )
     # A paid invoice stays paid, and a recurring one stays in the analysis.
-    assert db.collections["invoices"]["inv_103"] == {**before, "amount": 90}
+    assert db.of("ada")["inv_103"] == {**before, "amount": 90}
 
 
 def test_update_without_changes_and_incomplete_new_invoice(db):
-    before = json.dumps(db.collections)
+    before = json.dumps(db.docs)
 
-    assert agent.create_or_update_invoice("inv_101") == (
+    assert agent.create_or_update_invoice("inv_101", ADA) == (
         "Nothing to change on invoice inv_101."
     )
-    assert agent.create_or_update_invoice("inv_900", vendor="Acme") == (
+    assert agent.create_or_update_invoice("inv_900", ADA, vendor="Acme") == (
         "Invoice inv_900 does not exist yet: a new invoice needs a vendor and an amount."
     )
-    assert json.dumps(db.collections) == before
+    assert json.dumps(db.docs) == before
 
 
 def test_unknown_status_is_refused(db):
     # list_invoices only looks for "pending" and "paid": any other value hides it.
-    assert agent.create_or_update_invoice("inv_101", status="Overdue") == (
+    assert agent.create_or_update_invoice("inv_101", ADA, status="Overdue") == (
         "Invalid status 'overdue': use 'pending' or 'paid'."
     )
-    assert db.collections["invoices"]["inv_101"]["status"] == "pending"
+    assert db.of("ada")["inv_101"]["status"] == "pending"
 
 
 @pytest.mark.parametrize("bad_id", ["INV/2026/01", "INV/01", "", " "])
@@ -164,30 +171,30 @@ def test_ids_that_are_not_one_firestore_document_are_refused(db, bad_id):
         "(use '-' instead)."
     )
 
-    assert agent.create_or_update_invoice(bad_id, "Acme", 5.0) == expected
-    assert agent.get_invoice(bad_id) == expected
-    assert agent.pay_invoice(bad_id) == expected
-    assert len(db.collections["invoices"]) == 3
+    assert agent.create_or_update_invoice(bad_id, ADA, "Acme", 5.0) == expected
+    assert agent.get_invoice(bad_id, ADA) == expected
+    assert agent.pay_invoice(bad_id, ADA) == expected
+    assert len(db.of("ada")) == 3
 
 
 def test_pay_invoice_marks_it_paid(db):
-    message = agent.pay_invoice("inv_101")
+    message = agent.pay_invoice("inv_101", ADA)
 
     assert message == "Invoice inv_101 for Acme Corp has been marked as PAID."
-    assert db.collections["invoices"]["inv_101"]["status"] == "paid"
+    assert db.of("ada")["inv_101"]["status"] == "paid"
 
 
 def test_pay_invoice_without_vendor_and_missing_invoice(db):
-    db.collections["invoices"]["inv_300"] = {"id": "inv_300", "status": "pending"}
+    db.docs["users/ada/invoices/inv_300"] = {"id": "inv_300", "status": "pending"}
 
-    assert agent.pay_invoice("inv_300") == (
+    assert agent.pay_invoice("inv_300", ADA) == (
         "Invoice inv_300 for Unknown has been marked as PAID."
     )
-    assert agent.pay_invoice("nope") == "Invoice nope not found."
+    assert agent.pay_invoice("nope", ADA) == "Invoice nope not found."
 
 
 def test_analyze_subscriptions_flags_items_over_threshold(db):
-    summary = json.loads(agent.analyze_subscriptions(threshold=20.0))
+    summary = json.loads(agent.analyze_subscriptions(ADA, threshold=20.0))
 
     assert summary["active_subscription_count"] == 2
     assert summary["total_monthly_spend"] == 265.0
@@ -199,22 +206,50 @@ def test_analyze_subscriptions_flags_items_over_threshold(db):
 
 
 def test_analyze_subscriptions_adds_cents_exactly(db):
-    db.collections["invoices"] = {
-        str(i): {"id": str(i), "recurring": True, "amount": 0.1} for i in range(3)
+    db.docs = {
+        f"users/ada/invoices/{i}": {"id": str(i), "recurring": True, "amount": 0.1} for i in range(3)
     }
 
-    summary = json.loads(agent.analyze_subscriptions())
+    summary = json.loads(agent.analyze_subscriptions(ADA))
 
     assert summary["total_monthly_spend"] == 0.3  # floats give 0.30000000000000004
 
 
 def test_analyze_subscriptions_treats_missing_amount_as_zero(db):
-    db.collections["invoices"] = {"x": {"id": "x", "recurring": True}}
+    db.docs = {"users/ada/invoices/x": {"id": "x", "recurring": True}}
 
-    summary = json.loads(agent.analyze_subscriptions(threshold=0.0))
+    summary = json.loads(agent.analyze_subscriptions(ADA, threshold=0.0))
 
     assert summary["total_monthly_spend"] == 0.0
     assert summary["flagged_subscriptions_over_threshold"] == []
+
+
+def test_two_people_use_the_same_invoice_number(db):
+    agent.create_or_update_invoice("inv_101", BOB, vendor="Bakery", amount=7.0)
+    agent.pay_invoice("inv_101", BOB)
+
+    assert json.loads(agent.get_invoice("inv_101", BOB))["vendor"] == "Bakery"
+    assert db.of("bob")["inv_101"]["status"] == "paid"
+    assert db.of("ada") == {invoice["id"]: invoice for invoice in INVOICES}
+
+
+def test_nobody_reaches_the_invoices_of_somebody_else(db):
+    assert json.loads(agent.list_invoices(BOB)) == []
+    assert agent.get_invoice("inv_101", BOB) == "Invoice inv_101 not found."
+    assert agent.pay_invoice("inv_101", BOB) == "Invoice inv_101 not found."
+    assert json.loads(agent.analyze_subscriptions(BOB))["all_subscriptions"] == []
+    assert db.of("bob") == {}
+
+
+@pytest.mark.asyncio
+async def test_the_model_cannot_choose_the_person(db):
+    """Neither by an argument of its own nor by one with the name of the real one."""
+    tool = FunctionTool(agent.list_invoices)
+
+    declared = tool._get_declaration().model_dump_json()
+    assert "tool_context" not in declared and "person" not in declared
+    for trick in ({"person": "ada"}, {"user_id": "ada"}, {"tool_context": ADA}):
+        assert json.loads(await tool.run_async(args=trick, tool_context=BOB)) == []
 
 
 # --- HTTP tools ------------------------------------------------------------
@@ -459,7 +494,8 @@ def media(monkeypatch):
     _FakeGenaiClient.calls = []
     FakeStorageClient.instances = []
     monkeypatch.setattr(agent.genai, "Client", _FakeGenaiClient)
-    monkeypatch.setattr(agent.storage, "Client", FakeStorageClient)
+    monkeypatch.setattr(receipts.storage, "Client", FakeStorageClient)
+    monkeypatch.setenv("RECEIPTS_BUCKET", "receipts-of-all")
     return _FakeGenaiClient
 
 
@@ -472,7 +508,7 @@ def _image_response(*parts):
 def _uploads():
     (client,) = FakeStorageClient.instances
     assert client.project == agent.PROJECT_ID
-    return client.buckets[agent.BUCKET_NAME].uploads
+    return client.buckets["receipts-of-all"].uploads
 
 
 @pytest.mark.asyncio
@@ -496,21 +532,21 @@ async def test_receipt_image_is_saved_and_uploaded(media):
     (filename, part) = ctx.artifacts[0]
     assert filename.startswith("receipt_") and filename.endswith(".png")
     assert part is image_part
-    assert _uploads() == [(filename, b"PNG", "image/png")]
+    assert _uploads() == [(f"users/ada/{filename}", b"PNG", "image/png")]
     assert result == (
-        "Successfully generated receipt image! Public URL: "
-        f"https://storage.googleapis.com/{agent.BUCKET_NAME}/{filename}"
+        f"Successfully generated receipt image! Address: /api/receipts/{filename}"
     )
+    assert NAME.fullmatch(filename)  # the page's server accepts exactly such names
 
 
 @pytest.mark.asyncio
 async def test_two_receipts_in_the_same_second_get_different_files(media, monkeypatch):
-    class FrozenClock(agent.datetime.datetime):
+    class FrozenClock(receipts.datetime.datetime):
         @classmethod
         def now(cls, tz=None):
             return cls(2026, 1, 1)
 
-    monkeypatch.setattr(agent.datetime, "datetime", FrozenClock)
+    monkeypatch.setattr(receipts.datetime, "datetime", FrozenClock)
     media.response = _image_response(
         SimpleNamespace(inline_data=SimpleNamespace(mime_type="image/png", data=b"P"))
     )
@@ -566,6 +602,28 @@ async def test_receipt_image_jpeg_and_default_mime(media):
 
 
 @pytest.mark.asyncio
+async def test_without_a_bucket_a_receipt_stays_in_the_artifacts_panel(media, monkeypatch):
+    monkeypatch.delenv("RECEIPTS_BUCKET")
+    media.response = _image_response(
+        SimpleNamespace(inline_data=SimpleNamespace(mime_type="image/png", data=b"P"))
+    )
+    ctx = FakeToolContext()
+
+    result = await agent.generate_payment_receipt_image("x", ctx)
+
+    assert result.endswith("It is in the Artifacts panel. There is no address to show it from.")
+    assert len(ctx.artifacts) == 1
+    assert FakeStorageClient.instances == []
+
+
+@pytest.mark.parametrize("person", ["", "ada/../bob"])
+def test_a_receipt_belongs_to_one_person(media, person):
+    with pytest.raises(ValueError, match="one person"):
+        receipts.save("p", person, "receipt.png", b"P", "image/png")
+    assert FakeStorageClient.instances == []
+
+
+@pytest.mark.asyncio
 async def test_receipt_image_without_image_data(media):
     media.response = _image_response(SimpleNamespace(inline_data=None))
     ctx = FakeToolContext()
@@ -604,11 +662,11 @@ async def test_summary_video_with_base64_data(media):
     assert isinstance(part, types.Part)
     assert part.inline_data.data == b"VIDEO"
     assert part.inline_data.mime_type == "video/webm"
-    assert _uploads() == [(filename, b"VIDEO", "video/webm")]
-    assert result.startswith(
-        "Successfully generated payment summary video! Public URL: "
+    assert _uploads() == [(f"users/ada/{filename}", b"VIDEO", "video/webm")]
+    assert result == (
+        f"Successfully generated payment summary video! Address: /api/receipts/{filename}"
     )
-    assert result.endswith(f"/{agent.BUCKET_NAME}/{filename}")
+    assert NAME.fullmatch(filename)
 
 
 @pytest.mark.asyncio

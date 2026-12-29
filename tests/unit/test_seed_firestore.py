@@ -5,53 +5,50 @@ from pathlib import Path
 
 import pytest
 
+from app.agent import PROJECT_ID
+from app.invoices import SAMPLES
 from tests.unit.fakes import FakeFirestore
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "seed_firestore.py"
 
 
 @pytest.fixture
-def fake_db(monkeypatch):
+def run(monkeypatch):
     db = FakeFirestore()
     projects = []
+    monkeypatch.setattr(
+        "google.cloud.firestore.Client", lambda project: projects.append(project) or db
+    )
 
-    def client(project):
-        projects.append(project)
-        return db
+    def with_arguments(*arguments):
+        monkeypatch.setattr("sys.argv", [str(SCRIPT), *arguments])
+        runpy.run_path(str(SCRIPT), run_name="__main__")
 
-    monkeypatch.setattr("google.cloud.firestore.Client", client)
-    db.projects = projects
-    return db
-
-
-def test_seed_writes_the_sample_invoices(fake_db, capsys):
-    namespace = runpy.run_path(str(SCRIPT))
-    namespace["seed_database"]()
-
-    invoices = fake_db.collections["invoices"]
-    assert list(invoices) == ["inv_101", "inv_102", "inv_103", "inv_104"]
-    assert invoices["inv_103"]["status"] == "paid"
-    assert invoices["inv_101"] == {
-        "id": "inv_101",
-        "vendor": "Acme Corp",
-        "description": "Enterprise SaaS License",
-        "amount": 250.0,
-        "due_date": "2026-10-01",
-        "status": "pending",
-        "category": "Software",
-        "recurring": True,
-    }
-    assert sum(inv["recurring"] for inv in invoices.values()) == 3
-    assert fake_db.projects == [namespace["PROJECT_ID"]]
-
-    out = capsys.readouterr().out.splitlines()
-    assert out[0] == f"Connecting to Firestore for project: {namespace['PROJECT_ID']}"
-    assert out[1] == "Seeded invoice: inv_101 - Acme Corp ($250.0)"
-    assert out[-1] == "Firestore seeding completed successfully!"
+    with_arguments.db = db
+    with_arguments.projects = projects
+    return with_arguments
 
 
-def test_running_the_script_seeds_the_database(fake_db, capsys):
-    runpy.run_path(str(SCRIPT), run_name="__main__")
+def test_seed_writes_the_sample_invoices_for_one_person(run, capsys):
+    run("ada")
 
-    assert len(fake_db.collections["invoices"]) == 4
-    assert "seeding completed" in capsys.readouterr().out
+    invoices = [d for path, d in run.db.docs.items() if path.startswith("users/ada/invoices/")]
+    assert invoices == SAMPLES
+    assert run.projects == [PROJECT_ID]
+    assert "ada now has 4 sample invoices" in capsys.readouterr().out
+
+
+def test_a_second_run_leaves_what_the_person_changed(run, capsys):
+    run("ada")
+    run.db.docs["users/ada/invoices/inv_101"]["status"] = "paid"
+
+    run("ada")
+
+    assert run.db.docs["users/ada/invoices/inv_101"]["status"] == "paid"
+    assert "Nothing was changed" in capsys.readouterr().out
+
+
+def test_it_needs_a_person(run):
+    with pytest.raises(SystemExit, match="Which person"):
+        run()
+    assert run.db.docs == {}

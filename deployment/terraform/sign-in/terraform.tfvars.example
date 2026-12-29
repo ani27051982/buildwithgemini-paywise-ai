@@ -1,0 +1,7 @@
+project_id                  = "your-gcp-project-id"
+region                      = "us-east1"
+domain                      = "paywise.example.com"
+sign_in_domain              = "signin.example.com"
+agent_runtime_resource_name = "projects/<number>/locations/us-east1/reasoningEngines/<id>"
+agent_service_account       = "simple-agent-app@your-gcp-project-id.iam.gserviceaccount.com"
+image_tag                   = "v1"

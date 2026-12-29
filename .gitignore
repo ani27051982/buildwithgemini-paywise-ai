@@ -229,3 +229,9 @@ py_packages/
 # Coverage output (CI only)
 coverage-web/
 .coverage-badges/
+
+# The state holds secrets, and the values are your own
+*.tfstate
+*.tfstate.*
+*.tfvars
+!deployment/terraform/single-project/vars/*.tfvars

@@ -19,14 +19,23 @@ const flush = async () => {
 
 function reply(body, status = 200) {
   const raw = typeof body === "string" ? body : JSON.stringify(body);
-  return { status, text: async () => raw };
+  return { status, ok: status < 400, text: async () => raw, json: async () => JSON.parse(raw) };
 }
 
-async function startChat() {
+const ADA = { id: "ada", name: "Ada Member", roles: ["member"], signIn: true };
+
+/* Opens the page. `me` is how the server answers the question who is signed in. */
+async function openPage(me = reply(ADA)) {
   document.body.innerHTML = bodyHtml;
   vi.resetModules();
+  if (me instanceof Error) fetch.mockRejectedValueOnce(me);
+  else fetch.mockResolvedValueOnce(me);
   await import("../../frontend/static/app.js");
+  await flush();
 }
+
+const byId = (id) => document.getElementById(id);
+const click = async (id) => { byId(id).click(); await flush(); };
 
 async function send(message, response) {
   if (response instanceof Error) fetch.mockRejectedValueOnce(response);
@@ -48,7 +57,9 @@ describe("PayWise chat UI", () => {
   beforeEach(async () => {
     globalThis.fetch = vi.fn();
     sessionStorage.clear();
-    await startChat();
+    document.cookie = "XSRF-TOKEN=; max-age=0";
+    await openPage();
+    fetch.mockClear();
   });
 
   afterEach(() => {
@@ -74,13 +85,10 @@ describe("PayWise chat UI", () => {
     expect(document.getElementById("input").value).toBe("");
     const agent = document.querySelector(".msg.agent .bubble");
     expect(agent.textContent).toBe("…");
-    expect(fetch).toHaveBeenCalledWith("/chat", {
+    expect(fetch).toHaveBeenCalledWith("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        message: "show bills",
-        user_id: sessionStorage.getItem("paywise-conversation"),
-      }),
+      body: JSON.stringify({ message: "show bills" }),
     });
 
     release(reply({ parts: [{ kind: "text", text: "You have 2 bills." }, { text: "Untyped part" }] }));
@@ -91,33 +99,36 @@ describe("PayWise chat UI", () => {
     expect(agent.classList.contains("rich")).toBe(false);
   });
 
-  it("sends one random conversation ID per tab, also after a reload", async () => {
-    const sentId = () => JSON.parse(fetch.mock.calls.at(-1)[1].body).user_id;
-    const ok = () => reply({ parts: [{ kind: "text", text: "ok" }] });
+  it("goes on with the conversation that the agent named, for the same person only", async () => {
+    const sent = () => JSON.parse(fetch.mock.calls.at(-1)[1].body).conversation;
+    const ok = (conversation) => reply({ parts: [{ kind: "text", text: "ok" }], conversation });
 
-    await send("one", ok());
-    const first = sentId();
-    await startChat(); // reload of the same tab
-    await send("two", ok());
-    expect(sentId()).toBe(first);
+    await send("one", ok("chat-1"));
+    expect(sent()).toBeUndefined();
+    await openPage(); // reload of the same tab
+    await send("two", ok("chat-1"));
+    expect(sent()).toBe("chat-1");
 
-    sessionStorage.clear(); // another visitor
-    await startChat();
-    await send("three", ok());
-
-    expect(first).toMatch(/^[0-9a-f]{32}$/);
-    expect(sentId()).toMatch(/^[0-9a-f]{32}$/);
-    expect(sentId()).not.toBe(first);
+    await openPage(reply({ ...ADA, id: "bob" })); // another person in the same tab
+    await send("three", ok(null));
+    expect(sent()).toBeUndefined();
   });
 
-  it("asks for what each example button says", async () => {
-    const calls = [...document.querySelectorAll(".example-chip")].map((b) => [
-      b.textContent,
-      b.getAttribute("onclick"),
-    ]);
+  it("sends the value of the gateway's cookie with a message", async () => {
+    document.cookie = "XSRF-TOKEN=abc-123";
+    await send("hi", reply({ parts: [] }));
+    expect(fetch.mock.calls[0][1].headers["X-XSRF-TOKEN"]).toBe("abc-123");
+  });
 
-    expect(calls[0][0]).toContain("pending invoices");
-    expect(calls[0][1]).toContain("pending invoices");
+  it("sends what an example button says", async () => {
+    fetch.mockResolvedValueOnce(reply({ parts: [{ kind: "text", text: "ok" }] }));
+    const chip = document.querySelector(".example-chip");
+    expect(chip.textContent).toContain("pending invoices");
+
+    chip.click();
+    await flush();
+
+    expect(JSON.parse(fetch.mock.calls[0][1].body).message).toBe("Show my pending invoices");
   });
 
   it("renders an A2UI card with every supported component", async () => {
@@ -137,7 +148,7 @@ describe("PayWise chat UI", () => {
       comp("label", { Text: { text: { literalString: "Acme" }, usageHint: "BODY" } }),
       comp("icon", { Icon: { name: { literalString: "locationOn" } } }),
       comp("div", { Divider: {} }),
-      comp("img", { Image: { url: { literalString: "https://cdn.example/r.png" }, alt: "Receipt" } }),
+      comp("img", { Image: { url: { literalString: "/api/receipts/receipt_1.png" }, alt: "Receipt" } }),
       comp("badimg", { Image: { src: "receipt_1.png" } }),
       comp("hlist", { List: { direction: "horizontal", children: { explicitList: ["icon2"] } } }),
       comp("icon2", { Icon: { name: "credit Card" } }),
@@ -168,19 +179,38 @@ describe("PayWise chat UI", () => {
     expect(kids[3].children[0].textContent).toBe("Acme");
     expect(kids[3].children[1].className).toBe("material-symbols-outlined");
     expect(kids[3].children[1].textContent).toBe("location_on");
-    expect(kids[5].getAttribute("src")).toBe("https://cdn.example/r.png");
+    expect(kids[5].getAttribute("src")).toBe("/api/receipts/receipt_1.png");
     expect(kids[5].alt).toBe("Receipt");
     expect(kids[6].children[0].textContent).toBe("credit_card");
     expect(kids[7].children[0].className).toBe("a2row");
   });
 
   it("uses an empty alt text and no title when they are missing", async () => {
-    const parts = surface("img", [comp("img", { Image: { url: "http://x/y.png" } })]);
+    const parts = surface("img", [comp("img", { Image: { url: "/api/receipts/y.jpg" } })]);
 
     const bubble = await send("img", reply({ parts }));
 
     expect(bubble.querySelector("img").alt).toBe("");
-    expect(bubble.querySelector("img").getAttribute("src")).toBe("http://x/y.png");
+    expect(bubble.querySelector("img").getAttribute("src")).toBe("/api/receipts/y.jpg");
+  });
+
+  it("loads no picture from another site, which could carry what is in the chat there", async () => {
+    for (const url of ["https://evil.example/p.png?d=250", "//evil.example/api/receipts/a.png", "/api/receipts/a.png?x", "/api/receipts/../me.png"]) {
+      const bubble = await send("img", reply({ parts: surface("c", [comp("c", { Card: { child: "i" } }), comp("i", { Image: { url } })]) }));
+      expect(bubble.querySelector("img")).toBeNull();
+    }
+  });
+
+  it("turns the address of a receipt or video into a link", async () => {
+    const video = "/api/receipts/payment_summary_1.mp4";
+    const bubble = await send("video", reply({ parts: [{ kind: "text", text: `Here: ${video}. And /api/receipts/r.png` }] }));
+
+    expect(bubble.textContent).toBe("Here: Open the video. And Open the receipt");
+    const links = [...bubble.querySelectorAll("a")];
+    expect(links.map((a) => a.getAttribute("href"))).toEqual([video, "/api/receipts/r.png"]);
+
+    const card = await send("card", reply({ parts: surface("t", [comp("t", { Text: { text: video } })]) }));
+    expect(card.querySelector(".a2text a").getAttribute("href")).toBe(video);
   });
 
   it("infers root components when beginRendering names no valid root", async () => {
@@ -262,22 +292,26 @@ describe("PayWise chat UI", () => {
 
   it("says when the reply is empty", async () => {
     expect((await send("a", reply({ parts: [] }))).textContent).toBe("(no response)");
-    expect((await send("b", reply({}))).textContent).toBe("(no response)");
     expect((await send("c", reply({ parts: [{ kind: "text" }] }))).textContent).toBe("(no response)");
   });
 
-  it("shows a readable error for a non-JSON server reply", async () => {
-    const bubble = await send("hi", reply("Internal Server Error", 500));
+  it("shows readable errors", async () => {
+    const shown = async (answer) => (await send("hi", answer)).textContent;
 
-    expect(bubble.textContent).toBe(
-      "Error: Server returned non-JSON (HTTP 500). Internal Server Error",
-    );
+    expect(await shown(reply({ detail: "Try again shortly." }, 502))).toBe("Try again shortly.");
+    expect(await shown(reply("<h1>Bad gateway</h1>", 502))).toBe("The server gave no answer (HTTP 502).");
+    expect(await shown(reply({}))).toBe("The server gave no answer (HTTP 200).");
+    expect(await shown(reply("", 429))).toBe("That was a lot of messages. Wait a minute and try again.");
+    expect(await shown(new Error("Failed to fetch"))).toBe("Failed to fetch");
+    expect(byId("chat").hidden).toBe(false);
   });
 
-  it("shows network failures", async () => {
-    const bubble = await send("hi", new Error("Failed to fetch"));
+  it("asks to sign in again when the session has ended, and keeps the message", async () => {
+    await send("pay inv_101", reply({}, 401));
 
-    expect(bubble.textContent).toBe("Error: Failed to fetch");
+    expect(byId("gate").hidden).toBe(false);
+    expect(byId("sign-in").hidden).toBe(false);
+    expect(byId("input").value).toBe("pay inv_101");
   });
 
   it("keeps a running conversation log", async () => {
@@ -288,5 +322,98 @@ describe("PayWise chat UI", () => {
       (m) => `${m.className}:${m.textContent}`,
     );
     expect(messages).toEqual(["msg user:one", "msg agent:1", "msg user:two", "msg agent:2"]);
+  });
+});
+
+describe("Who is signed in", () => {
+  beforeEach(() => {
+    globalThis.fetch = vi.fn();
+    sessionStorage.clear();
+  });
+
+  it("offers to sign in when nobody is", async () => {
+    await openPage(reply({ detail: "Sign in first" }, 401));
+
+    expect(byId("gate-text").textContent).toBe("Sign in to see your invoices.");
+    expect(byId("sign-in").hidden).toBe(false);
+    expect(byId("sign-in").getAttribute("href")).toBe("/auth/sign-in?returnTo=/");
+    expect(byId("chat").hidden).toBe(true);
+    expect(byId("sign-out").hidden).toBe(true);
+  });
+
+  it("opens the chat for a member", async () => {
+    await openPage();
+
+    expect(byId("chat").hidden).toBe(false);
+    expect(byId("gate").hidden).toBe(true);
+    expect(byId("who").textContent).toBe("Ada Member");
+    expect(byId("sign-out").hidden).toBe(false);
+    expect(byId("notice").hidden).toBe(true);
+  });
+
+  it("says so when sign-in is off", async () => {
+    await openPage(reply({ id: "local", name: "Local user", roles: ["member"], signIn: false }));
+
+    expect(byId("notice").hidden).toBe(false);
+    expect(byId("sign-out").hidden).toBe(true);
+    expect(byId("chat").hidden).toBe(false);
+  });
+
+  it("tells somebody without the role whom to ask", async () => {
+    await openPage(reply({ ...ADA, name: "Nora", roles: [] }));
+
+    expect(byId("gate-text").textContent).toContain("Welcome, Nora. Your account isn't a member yet.");
+    expect(byId("sign-in").hidden).toBe(true);
+    expect(byId("sign-out").hidden).toBe(false);
+  });
+
+  it("offers another try when the server or Keycloak is away", async () => {
+    await openPage(new Error("Failed to fetch"));
+    expect(byId("gate-text").textContent).toBe("PayWise can't be reached right now.");
+
+    fetch.mockResolvedValueOnce(reply({ detail: "Sign-in is not available right now." }, 503));
+    await click("retry");
+    expect(byId("gate-text").textContent).toBe("Sign-in is not available right now.");
+    fetch.mockResolvedValueOnce(reply({}, 500));
+    await click("retry");
+    expect(byId("gate-text").textContent).toBe("PayWise can't be reached right now.");
+
+    fetch.mockResolvedValueOnce(reply(ADA));
+    await click("retry");
+    expect(byId("chat").hidden).toBe(false);
+  });
+
+  it("signs out and leaves nothing for the next person", async () => {
+    document.cookie = "XSRF-TOKEN=abc-123";
+    await openPage();
+    await send("my secret", reply({ parts: [{ kind: "text", text: "kept" }], conversation: "chat-1" }));
+
+    fetch.mockResolvedValueOnce(reply({ signedOutEverywhere: true }));
+    await click("sign-out");
+
+    expect(fetch).toHaveBeenLastCalledWith("/auth/sign-out", { method: "POST", headers: { "X-XSRF-TOKEN": "abc-123" } });
+    expect(byId("gate-text").textContent).toBe("You are signed out.");
+    expect(byId("log").textContent + byId("who").textContent).toBe("");
+    expect(sessionStorage).toHaveLength(0);
+    expect(byId("chat").hidden).toBe(true);
+  });
+
+  it("says when the sign-in page could not be told, and when signing out failed", async () => {
+    await openPage();
+    fetch.mockRejectedValueOnce(new Error("offline"));
+    await click("sign-out");
+    expect(byId("who").textContent).toBe("Signing out did not work. Try again.");
+    expect(byId("chat").hidden).toBe(false);
+
+    fetch.mockResolvedValueOnce(reply({ signedOutEverywhere: false }));
+    await click("sign-out");
+    expect(byId("gate-text").textContent).toContain("close the browser too");
+  });
+
+  it("counts a session that had ended by itself as signed out", async () => {
+    await openPage();
+    fetch.mockResolvedValueOnce(reply({}, 401));
+    await click("sign-out");
+    expect(byId("gate-text").textContent).toBe("You are signed out.");
   });
 });

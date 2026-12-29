@@ -58,7 +58,7 @@ def server(server_env):
 
 
 def test_module_setup(server, server_env):
-    assert server.project_id == "test-proj"
+    assert server.sign_in is None
     assert server.allow_origins is None
     assert server.app.title == "simple-agent"
     assert server.app.description == "API for interacting with the Agent simple-agent"
@@ -125,10 +125,13 @@ def test_lifespan_builds_runner_and_a2a_routes(server):
     assert body["url"].endswith("/a2a/app")
 
 
-def test_running_as_script_starts_uvicorn(server_env):
+@pytest.mark.parametrize(("sign_in", "host"), [(False, "127.0.0.1"), (True, "0.0.0.0")])
+def test_running_as_script_starts_uvicorn(server_env, realm, sign_in, host):
+    for name, value in realm.env.items() if sign_in else ():
+        server_env.setenv(name, value)
     calls = []
     server_env.setattr("uvicorn.run", lambda app, **kw: calls.append((app, kw)))
 
     namespace = runpy.run_module("app.fast_api_app", run_name="__main__")
 
-    assert calls == [(namespace["app"], {"host": "0.0.0.0", "port": 8000})]
+    assert calls == [(namespace["app"], {"host": host, "port": 8000})]

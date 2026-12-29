@@ -1,0 +1,19 @@
+{
+  "about": "Who may sign in to PayWise, and as what. make_realm.py writes the two Keycloak realms from this file. Author: Animesh Kumar Dubey",
+  "realm": "paywise",
+  "displayName": "PayWise AI",
+  "cloud": "cloud-run",
+  "publicUrl": "http://localhost:8080",
+  "audience": "paywise-api",
+  "roles": {
+    "member": {"description": "Sees and changes their own invoices, memories and receipts"}
+  },
+  "people": [
+    {"username": "ada", "firstName": "Ada", "lastName": "Member", "roles": ["member"]},
+    {"username": "ben", "firstName": "Ben", "lastName": "Member", "roles": ["member"]},
+    {"username": "nora", "firstName": "Nora", "lastName": "Newcomer", "roles": []}
+  ],
+  "systems": [
+    {"clientId": "demo-robot", "name": "Demo and load script", "roles": ["member"], "localOnly": true}
+  ]
+}

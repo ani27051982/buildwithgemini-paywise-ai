@@ -1,62 +1,30 @@
-import os
+"""Gives one person the sample invoices, unless they have them already.
+
+    PAYWISE_PROJECT=my-project uv run python scripts/seed_firestore.py <person ID>
+
+The person ID is Keycloak's own ID of the account, on the account's page under Users.
+
+Author: Animesh Kumar Dubey
+"""
+
+import sys
+
 from google.cloud import firestore
 
-PROJECT_ID = "qwiklabs-gcp-02-b75a471b60ce"
+from app.agent import PROJECT_ID
+from app.invoices import SAMPLES, FirestoreInvoices
 
-def seed_database():
+
+def seed_database(person: str) -> None:
     print(f"Connecting to Firestore for project: {PROJECT_ID}")
-    db = firestore.Client(project=PROJECT_ID)
-    
-    sample_invoices = [
-        {
-            "id": "inv_101",
-            "vendor": "Acme Corp",
-            "description": "Enterprise SaaS License",
-            "amount": 250.00,
-            "due_date": "2026-10-01",
-            "status": "pending",
-            "category": "Software",
-            "recurring": True,
-        },
-        {
-            "id": "inv_102",
-            "vendor": "CloudHost Inc",
-            "description": "Monthly Cloud Hosting",
-            "amount": 45.00,
-            "due_date": "2026-09-28",
-            "status": "pending",
-            "category": "Infrastructure",
-            "recurring": True,
-        },
-        {
-            "id": "inv_103",
-            "vendor": "Office Supplies Co",
-            "description": "Printer Paper & Desk Supplies",
-            "amount": 85.50,
-            "due_date": "2026-09-15",
-            "status": "paid",
-            "category": "Supplies",
-            "recurring": False,
-        },
-        {
-            "id": "inv_104",
-            "vendor": "Designify",
-            "description": "Design Assets Subscription",
-            "amount": 15.00,
-            "due_date": "2026-10-05",
-            "status": "pending",
-            "category": "Subscription",
-            "recurring": True,
-        },
-    ]
+    store = FirestoreInvoices(firestore.Client(project=PROJECT_ID))
+    if store.add_samples(person):
+        print(f"{person} now has {len(SAMPLES)} sample invoices.")
+    else:
+        print(f"{person} had sample invoices before. Nothing was changed.")
 
-    collection_ref = db.collection("invoices")
-    for inv in sample_invoices:
-        doc_ref = collection_ref.document(inv["id"])
-        doc_ref.set(inv)
-        print(f"Seeded invoice: {inv['id']} - {inv['vendor']} (${inv['amount']})")
-
-    print("Firestore seeding completed successfully!")
 
 if __name__ == "__main__":
-    seed_database()
+    if len(sys.argv) != 2:
+        sys.exit("Which person? Give the ID of their account in Keycloak.")
+    seed_database(sys.argv[1])

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any, ClassVar
 
+from google.api_core.exceptions import AlreadyExists
+
 
 class FakeSnapshot:
     def __init__(self, data: dict | None):
@@ -16,52 +18,78 @@ class FakeSnapshot:
 
 
 class FakeDocument:
-    def __init__(self, store: dict, doc_id: str):
+    def __init__(self, store: dict, path: str):
         self._store = store
-        self.id = doc_id
+        self.path = path
+
+    def collection(self, name: str) -> FakeCollection:
+        return FakeCollection(self._store, f"{self.path}/{name}")
 
     def get(self) -> FakeSnapshot:
-        return FakeSnapshot(self._store.get(self.id))
+        return FakeSnapshot(self._store.get(self.path))
 
     def set(self, data: dict) -> None:
-        self._store[self.id] = dict(data)
+        self._store[self.path] = dict(data)
 
     def update(self, changes: dict) -> None:
-        self._store[self.id].update(changes)
+        self._store[self.path].update(changes)
 
 
-class FakeQuery:
-    def __init__(self, store: dict, filters: tuple = ()):
+class FakeCollection:
+    def __init__(self, store: dict, path: str, filters: tuple = ()):
         self._store = store
-        self.filters = filters
+        self.path = path
+        self._filters = filters
 
-    def where(self, field: str, op: str, value: Any) -> FakeQuery:
-        assert op == "=="
-        return FakeQuery(self._store, (*self.filters, (field, value)))
+    def document(self, doc_id: str) -> FakeDocument:
+        return FakeDocument(self._store, f"{self.path}/{doc_id}")
+
+    def where(self, *, filter: Any) -> FakeCollection:
+        assert filter.op_string == "=="
+        one = (filter.field_path, filter.value)
+        return FakeCollection(self._store, self.path, (*self._filters, one))
 
     def stream(self):
-        for data in self._store.values():
-            if all(data.get(f) == v for f, v in self.filters):
+        for path, data in list(self._store.items()):
+            if path.rpartition("/")[0] == self.path and all(
+                data.get(field) == value for field, value in self._filters
+            ):
                 yield FakeSnapshot(data)
 
 
-class FakeCollection(FakeQuery):
-    def document(self, doc_id: str) -> FakeDocument:
-        return FakeDocument(self._store, doc_id)
+class FakeBatch:
+    """All of it or nothing, as in Firestore."""
+
+    def __init__(self, store: dict):
+        self._store = store
+        self._new: list[tuple[str, dict]] = []
+        self._must_be_new: list[str] = []
+
+    def create(self, doc: FakeDocument, data: dict) -> None:
+        self._must_be_new.append(doc.path)
+        self.set(doc, data)
+
+    def set(self, doc: FakeDocument, data: dict) -> None:
+        self._new.append((doc.path, dict(data)))
+
+    def commit(self) -> None:
+        if any(path in self._store for path in self._must_be_new):
+            raise AlreadyExists("Document already exists")
+        self._store.update(self._new)
 
 
 class FakeFirestore:
-    """Mimics the subset of google.cloud.firestore.Client the tools use."""
+    """The part of google.cloud.firestore.Client that the invoices use. ``docs`` holds every
+    document under its path."""
 
-    def __init__(self, invoices: list[dict] | None = None):
-        self.collections: dict[str, dict] = {"invoices": {}}
-        for inv in invoices or []:
-            self.collections["invoices"][inv["id"]] = dict(inv)
-        self.collection_names: list[str] = []
+    def __init__(self, docs: dict[str, dict] | None = None):
+        self.docs: dict[str, dict] = docs or {}
 
     def collection(self, name: str) -> FakeCollection:
-        self.collection_names.append(name)
-        return FakeCollection(self.collections.setdefault(name, {}))
+        return FakeCollection(self.docs, name)
+
+    def batch(self) -> FakeBatch:
+        return FakeBatch(self.docs)
 
 
 class FakeHTTPResponse:
@@ -111,7 +139,8 @@ class FakeStorageClient:
 
 
 class FakeToolContext:
-    def __init__(self):
+    def __init__(self, user_id: str = "ada"):
+        self.user_id = user_id
         self.artifacts: list[tuple[str, Any]] = []
 
     async def save_artifact(self, filename: str, part: Any) -> int:

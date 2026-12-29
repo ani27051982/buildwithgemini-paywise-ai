@@ -13,7 +13,7 @@ dependencies = [
     "opentelemetry-instrumentation-google-genai>=0.1.0,<1.0.0",
     "gcsfs>=2024.11.0",
     "google-cloud-logging>=3.12.0,<4.0.0",
-    "google-cloud-aiplatform[agent-engines,evaluation]>=1.156.0",
+    "google-cloud-aiplatform[agent-engines]>=1.156.0",
     "google-cloud-firestore>=2.19.0",
     "protobuf>=6.31.1,<7.0.0",
     "a2ui-agent-sdk>=0.4.0,<0.5.0",
@@ -21,6 +21,8 @@ dependencies = [
     "uvicorn[standard]>=0.53.0",
     "httpx>=0.28.1",
     "google-auth>=2.58.0",
+    "google-cloud-storage>=3.0.0,<4.0.0",
+    "pyjwt[crypto]>=2.10.0,<3.0.0",
 ]
 requires-python = ">=3.11,<3.14"
 
@@ -62,7 +64,7 @@ select = [
 ignore = ["E501", "C901", "B006"] # ignore line too long, too complex
 
 [tool.ruff.lint.isort]
-known-first-party = ["app", "frontend"]
+known-first-party = ["app", "frontend", "people"]
 
 [tool.ty]
 # ty is Astral's Rust-based type checker (same team as ruff/uv)
@@ -100,10 +102,10 @@ pythonpath = "."
 asyncio_default_fixture_loop_scope = "session"
 
 [tool.hatch.build.targets.wheel]
-packages = ["app","frontend"]
+packages = ["app", "frontend", "people"]
 
 
 
 [tool.coverage.run]
-source = ["app", "frontend", "scripts"]
+source = ["app", "frontend", "people", "scripts"]
 include_namespace_packages = true

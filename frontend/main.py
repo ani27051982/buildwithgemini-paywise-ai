@@ -1,13 +1,14 @@
-"""Minimal FastAPI proxy for a deployed A2A agent (Agent Runtime, agents-cli 1.1.0+).
+"""The server of the chat page: a small FastAPI proxy in front of the deployed A2A agent.
 
-The browser talks ONLY to this proxy (same origin, no CORS, no GCP creds in the
-browser). The proxy authenticates with Application Default Credentials and
-forwards chat to the deployed agent over the A2A protocol, returning replies as
-structured parts the chat UI knows how to show:
+The browser talks ONLY to this server's address (same origin, no CORS, no Google credentials
+in the browser). In front of it stands the sign-in gateway, which sends the person's token
+with each request. This server checks it (see permissions.json for who may use which route),
+passes the message on to the agent over the A2A protocol together with that token, and
+returns the reply as structured parts the chat UI knows how to show:
 
   * {"kind": "text", "text": ...}  -> a normal chat bubble
   * {"kind": "a2ui", "data": ...}  -> one A2UI message (beginRendering /
-    surfaceUpdate); static/index.html renders these as a card.
+    surfaceUpdate); static/app.js renders these as a card.
 
 Why A2A: agents-cli 1.1.0 (GA) deploys ADK agents to Agent Runtime as A2A agents
 and no longer registers the reasoning-engine operation schema the old
@@ -17,16 +18,19 @@ passthrough, so this proxy fetches the agent's card and sends messages with the
 a2a-sdk client (the same path `agents-cli run --mode a2a` uses). This works for
 both A2A and plain ADK 1.1.0 deployments (the container serves A2A either way).
 
-Run:
-  pip install -r requirements.txt
-  export AGENT_ENGINE_RESOURCE_NAME="projects/.../locations/.../reasoningEngines/..."
-  export AGENT_DIRECTORY="app"   # your agent's app directory (agents-cli-manifest.yaml)
-  python main.py                 # -> http://localhost:8080
+Run it beside the agent on your own computer, without sign-in:
+  uv run python -m app.fast_api_app                                 # the agent, port 8000
+  AGENT_URL=http://127.0.0.1:8000/a2a/app uv run python frontend/main.py   # http://localhost:8080
+
+Without AGENT_URL it calls the agent AGENT_ENGINE_RESOURCE_NAME on Agent Runtime with
+Application Default Credentials. That agent answers only members who signed in.
 """
 
+import asyncio
+import logging
 import os
 import uuid
-from collections import OrderedDict
+from typing import Annotated
 
 import google.auth
 import google.auth.transport.requests
@@ -43,9 +47,33 @@ from a2a.types import (
     TextPart,
     TransportProtocol,
 )
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import Response
+
+from frontend.breaker import Breaker
+from frontend.receipts import Receipts
+from people import (
+    LOCAL,
+    KeycloakAway,
+    Person,
+    SignIn,
+    SignInFirst,
+    from_this_computer,
+    load_rules,
+    token_check,
+)
+
+logger = logging.getLogger(__name__)
+
+# In the cloud this stops the start when the settings of the sign-in are missing.
+SIGN_IN = SignIn.from_env()
+_authenticate = token_check(SIGN_IN) if SIGN_IN else None
+RULES = load_rules("page")
 
 RESOURCE = os.environ.get(
     "AGENT_ENGINE_RESOURCE_NAME",
@@ -56,9 +84,11 @@ AGENT_DIRECTORY = os.environ.get("AGENT_DIRECTORY", "app")
 # Location is embedded in the resource name: projects/<p>/locations/<loc>/reasoningEngines/<id>.
 LOCATION = RESOURCE.split("/locations/")[1].split("/")[0]
 
+# An agent that is not on Agent Runtime, such as the one in Docker.
+AGENT_URL = os.environ.get("AGENT_URL", "")
 # A2A endpoint for an Agent Runtime deployment, via the Agent Engine HTTP
 # passthrough. The card lives at the well-known path under this base.
-A2A_BASE = (
+A2A_BASE = AGENT_URL or (
     f"https://{LOCATION}-aiplatform.googleapis.com/reasoningEngines/v1/"
     f"{RESOURCE}/api/a2a/{AGENT_DIRECTORY}"
 )
@@ -66,42 +96,33 @@ A2A_CARD_URL = f"{A2A_BASE}/.well-known/agent-card.json"
 
 # The agent tags its A2UI data parts with this mime type.
 _A2UI_MIME = "application/json+a2ui"
-
-# One set of ADC credentials, refreshed per request (access tokens expire ~1h).
-_creds, _ = google.auth.default(
-    scopes=["https://www.googleapis.com/auth/cloud-platform"]
-)
-
-
-def _auth_headers() -> dict[str, str]:
-    _creds.refresh(google.auth.transport.requests.Request())
-    return {
-        "Authorization": f"Bearer {_creds.token}",
-        "Content-Type": "application/json",
-    }
+# The agent looks for the person's token here (see app/app_utils/signed.py).
+_TOKEN = "paywise/person-token"
+# Every message costs. The gateway limits how many each person sends in a minute.
+LONGEST_MESSAGE = 4000
+AWAY = "The assistant can't be reached right now. Try again shortly."
 
 
-app = FastAPI()
+# ---- the agent --------------------------------------------------------------------------
+class GoogleToken:
+    """One set of Google credentials. An access token lasts about an hour."""
+
+    def __init__(self) -> None:
+        self._credentials, _ = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"]
+        )
+        self._one_at_a_time = asyncio.Lock()
+
+    async def headers(self) -> dict[str, str]:
+        async with self._one_at_a_time:
+            if not self._credentials.valid:
+                request = google.auth.transport.requests.Request()
+                await asyncio.to_thread(self._credentials.refresh, request)
+        return {"Authorization": f"Bearer {self._credentials.token}"}
 
 
-@app.exception_handler(Exception)
-async def _json_errors(request: Request, exc: Exception):
-    # Always return JSON so the browser never receives a plain-text 500 page
-    # (which shows up in the chat as "Unexpected token 'I', "Internal S"... is
-    # not valid JSON"). Any server-side failure now surfaces as a readable
-    # message in the chat bubble instead.
-    return JSONResponse(
-        status_code=200,
-        content={
-            "parts": [{"kind": "text", "text": f"Error: {type(exc).__name__}: {exc}"}]
-        },
-    )
-
-
-# Reuse ONE A2A context per chat page so the agent remembers the conversation,
-# keyed by the random ID the page sends as user_id. The oldest entries are dropped at the limit.
-_MAX_CONTEXTS = 10_000
-_contexts: OrderedDict[str, str] = OrderedDict()
+_google = None if AGENT_URL else GoogleToken()
+_breaker = Breaker()
 # Cache the agent card after the first fetch.
 _card: AgentCard | None = None
 
@@ -144,16 +165,11 @@ def _extract_parts(parts: list) -> list[dict]:
     return out
 
 
-@app.post("/chat")
-async def chat(req: Request):
-    body = await req.json()
-    message = body.get("message", "")
-    # Without an ID the message starts a conversation of its own. It must never
-    # join a shared one: callers would read and steer each other's chats.
-    user_id = body.get("user_id")
+async def _ask(text: str, conversation: str | None, token: str) -> dict:
+    """One message to the agent, in the name of the person who holds the token."""
     parts: list[dict] = []
-
-    async with httpx.AsyncClient(headers=_auth_headers(), timeout=120) as client:
+    headers = await _google.headers() if _google else {}
+    async with httpx.AsyncClient(headers=headers, timeout=120) as client:
         card = await _get_card(client)
         factory = ClientFactory(
             ClientConfig(
@@ -169,8 +185,9 @@ async def chat(req: Request):
         msg = Message(
             message_id=str(uuid.uuid4()),
             role=Role.user,
-            parts=[Part(root=TextPart(text=message))],
-            context_id=_contexts.get(user_id) if user_id else None,
+            parts=[Part(root=TextPart(text=text))],
+            context_id=conversation,
+            metadata={_TOKEN: token} if token else None,
         )
 
         last_task = None
@@ -181,11 +198,7 @@ async def chat(req: Request):
             task, update = event
             if task is not None:
                 last_task = task
-                if user_id and getattr(task, "context_id", None):
-                    _contexts[user_id] = task.context_id
-                    _contexts.move_to_end(user_id)
-                    if len(_contexts) > _MAX_CONTEXTS:
-                        _contexts.popitem(last=False)
+                conversation = getattr(task, "context_id", None) or conversation
             if isinstance(update, TaskArtifactUpdateEvent):
                 got_artifact_update = True
                 parts.extend(_extract_parts(update.artifact.parts))
@@ -206,10 +219,145 @@ async def chat(req: Request):
         # The turn produced no text or UI (e.g. the agent only ran tools, or a
         # tool stalled). Be honest rather than silent.
         parts = [{"kind": "text", "text": "(The agent didn't return a reply.)"}]
-    return JSONResponse({"parts": parts})
+    return {"parts": parts, "conversation": conversation}
 
 
-# Serve the chat UI (keep this mount last so /chat wins).
+# ---- who is asking ----------------------------------------------------------------------
+def _token(request: Request) -> str:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    return token if scheme.lower() == "bearer" else ""
+
+
+async def person(request: Request) -> Person:
+    """Whoever sent this request, if they may use the route."""
+    if _authenticate is None:
+        if not from_this_computer(request.client.host if request.client else None):
+            raise HTTPException(403, "Without sign-in, PayWise answers only to its own computer")
+        return LOCAL
+    try:
+        someone = await _authenticate(_token(request))
+    except SignInFirst:
+        raise HTTPException(401, "Sign in first") from None
+    except KeycloakAway:
+        raise HTTPException(503, "Sign-in is not available right now. Try again shortly.") from None
+    needed = RULES[_name_of(request.method, request.scope["route"].path)].roles
+    if needed and not needed & someone.roles:
+        raise HTTPException(403, "Your account isn't a member yet. Ask whoever invited you.")
+    return someone
+
+
+Asking = Annotated[Person, Depends(person)]
+
+
+# ---- the routes -------------------------------------------------------------------------
+# The gateway takes off the /api before it sends a request here. Without a gateway the page
+# calls the same addresses, so they are here with it.
+PREFIX = "" if SIGN_IN else "/api"
+api = APIRouter(prefix=PREFIX)
+
+
+def _name_of(method: str, path: str) -> str:
+    return f"{method} {path.removeprefix(PREFIX)}"
+
+
+class Chat(BaseModel):
+    message: str = Field(min_length=1, max_length=LONGEST_MESSAGE)
+    # The conversation that the last reply named. The agent opens it only for its own person.
+    conversation: str | None = Field(default=None, pattern=r"^[0-9a-zA-Z-]{1,64}$")
+
+
+@api.get("/healthz")
+async def healthz() -> dict:
+    return {"status": "ok"}
+
+
+@api.get("/me")
+async def me(someone: Asking) -> dict:
+    return {
+        "id": someone.id,
+        "name": someone.name,
+        "roles": sorted(someone.roles),
+        "signIn": SIGN_IN is not None,
+    }
+
+
+@api.post("/chat")
+async def chat(body: Chat, someone: Asking, request: Request) -> dict:
+    if not _breaker.lets_through():
+        raise HTTPException(503, AWAY, headers={"Retry-After": "10"})
+    well = False
+    try:
+        answer = await _ask(body.message, body.conversation, _token(request) if SIGN_IN else "")
+        well = True
+        return answer
+    except Exception:
+        # The reason can name internal addresses, so it stays in the log.
+        logger.exception("The agent gave no answer")
+        raise HTTPException(502, AWAY) from None
+    finally:
+        _breaker.done(well)
+
+
+_receipts: Receipts | None = None
+
+
+@api.get("/receipts/{name}")
+async def receipt(name: str, someone: Asking) -> RedirectResponse:
+    global _receipts
+    bucket = os.environ.get("RECEIPTS_BUCKET", "")
+    if bucket and _receipts is None:
+        _receipts = Receipts(bucket)
+    link = await asyncio.to_thread(_receipts.link, someone.id, name) if _receipts else None
+    if link is None:  # also for a receipt of somebody else
+        raise HTTPException(404, "There is no such receipt")
+    return RedirectResponse(link, 302, headers={"Cache-Control": "no-store"})
+
+
+app = FastAPI(title="PayWise AI", docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(api)
+
+
+@app.exception_handler(RequestValidationError)
+async def wrong_message(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The page shows ``detail``, so it is one sentence and not FastAPI's list."""
+    wrong = f"A message can have 1 to {LONGEST_MESSAGE:,} characters."
+    return JSONResponse({"detail": wrong}, status_code=422)
+
+
+# The page runs only its own script and loads pictures only from here and from the private
+# bucket, so a text hidden in an invoice can't send anything to another site.
+PAGE_RULES = "; ".join(
+    [
+        "default-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src https://fonts.gstatic.com",
+        f"img-src 'self' {os.environ.get('RECEIPTS_LOCAL_URL') or 'https://storage.googleapis.com'}",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+    ]
+)
+
+
+@app.middleware("http")
+async def page_rules(request: Request, call_next: RequestResponseEndpoint) -> Response:
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = PAGE_RULES
+    return response
+
+
+def require_every_route() -> None:
+    """Stops the start when a route has no line in permissions.json, so nobody can add an open
+    one by mistake."""
+    for route in api.routes:
+        for method in route.methods:
+            if _name_of(method, route.path) not in RULES:
+                raise RuntimeError(f"{method} {route.path} has no line in permissions.json")
+
+
+require_every_route()
+
+# Serve the chat UI (keep this mount last so the routes above win).
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
@@ -217,4 +365,6 @@ app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+    # Without sign-in, only this computer gets an answer.
+    host = "0.0.0.0" if SIGN_IN else "127.0.0.1"
+    uvicorn.run(app, host=host, port=int(os.environ.get("PORT", 8080)))

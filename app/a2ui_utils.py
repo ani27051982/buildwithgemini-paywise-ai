@@ -41,13 +41,12 @@ _FALLBACK_TEXT = (
     "I couldn't render that view. Could you ask again, maybe for a simpler summary?"
 )
 
-# adk web can only render an <Image> whose url is a real, fetchable http(s) link.
-# Models frequently emit an Image pointing at a bare artifact filename or a
-# relative path (e.g. "recipe_image_123.png"), which renders as a broken-image
-# icon. We swap those for this short note; the generated media still shows up in
-# the adk web Artifacts panel.
-_HTTP_URL_RE = re.compile(r"^https?://", re.I)
-_IMAGE_NOTE = "Image generated — open the Artifacts panel to view it."
+# A card shows only pictures that PayWise made for this person. Models sometimes emit an
+# Image that points at a bare filename, which renders as a broken-image icon, and a text
+# hidden in an invoice could ask for a picture from another site, whose address would carry
+# the person's data there. We swap both for this short note.
+_OWN_PICTURE_RE = re.compile(r"/api/receipts/[\w.-]+")
+_IMAGE_NOTE = "The picture can't be shown in this card."
 
 
 def _wrap_a2ui_part(a2ui_message: dict) -> types.Part:
@@ -128,12 +127,11 @@ def _extract_a2ui_messages(text: str) -> list[dict]:
 
 
 def _sanitize_image_components(messages: list[dict]) -> None:
-    """Replace un-fetchable <Image> components with a short <Text> note, in place.
+    """Replace all other <Image> components with a short <Text> note, in place.
 
     Keeps the component's `id` so any parent child-reference still resolves; only
     the component body changes from Image to Text. An Image is kept only if its
-    url is a literal http(s) link (a path-bound or relative/filename url can't be
-    fetched by adk web and would render as a broken-image icon).
+    url is literally the address of one of the person's own receipts.
     """
     for m in messages:
         surface = m.get("surfaceUpdate")
@@ -148,8 +146,8 @@ def _sanitize_image_components(messages: list[dict]) -> None:
             img = comp.get("Image")
             url = img.get("url") if isinstance(img, dict) else None
             literal = url.get("literalString") if isinstance(url, dict) else None
-            if isinstance(literal, str) and _HTTP_URL_RE.match(literal):
-                continue  # real link -> leave the Image alone
+            if isinstance(literal, str) and _OWN_PICTURE_RE.fullmatch(literal):
+                continue  # their own receipt -> leave the Image alone
             c["component"] = {
                 "Text": {
                     "text": {"literalString": _IMAGE_NOTE},
@@ -250,7 +248,7 @@ def a2ui_callback(
     if not messages:
         return None
 
-    # Turn un-fetchable <Image> URLs into a text note (no broken-image icons).
+    # Turn every other <Image> into a text note.
     _sanitize_image_components(messages)
 
     metadata = dict(llm_response.custom_metadata or {})

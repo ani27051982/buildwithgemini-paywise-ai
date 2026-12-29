@@ -67,7 +67,7 @@ def test_extract_ignores_non_a2ui_json() -> None:
     assert _extract_a2ui_messages('{"hello": "world"}') == []
 
 
-def test_sanitize_replaces_unfetchable_image_but_keeps_https() -> None:
+def test_sanitize_keeps_only_pictures_of_paywise() -> None:
     messages = [
         {
             "surfaceUpdate": {
@@ -79,11 +79,19 @@ def test_sanitize_replaces_unfetchable_image_but_keeps_https() -> None:
                         },
                     },
                     {
-                        "id": "good",
+                        "id": "elsewhere",
                         "component": {
                             "Image": {
-                                "url": {"literalString": "https://example.com/a.png"}
+                                "url": {
+                                    "literalString": "https://example.com/a.png?d=/api/receipts/a.png"
+                                }
                             }
+                        },
+                    },
+                    {
+                        "id": "good",
+                        "component": {
+                            "Image": {"url": {"literalString": "/api/receipts/a.png"}}
                         },
                     },
                 ]
@@ -93,9 +101,10 @@ def test_sanitize_replaces_unfetchable_image_but_keeps_https() -> None:
 
     _sanitize_image_components(messages)
 
-    bad, good = messages[0]["surfaceUpdate"]["components"]
+    bad, elsewhere, good = messages[0]["surfaceUpdate"]["components"]
     assert bad["id"] == "bad"
     assert bad["component"]["Text"]["text"]["literalString"] == _IMAGE_NOTE
+    assert elsewhere["component"] == bad["component"]
     assert "Image" in good["component"]
 
 

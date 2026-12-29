@@ -26,7 +26,6 @@ import os
 from typing import TYPE_CHECKING
 
 from a2a.server.apps import A2AFastAPIApplication
-from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.tasks import TaskStore
 from a2a.types import AgentCapabilities, AgentExtension
 from a2a.utils.constants import (
@@ -36,10 +35,14 @@ from a2a.utils.constants import (
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.a2a.utils.agent_card_builder import AgentCardBuilder
 
+from .signed import SignedMessages
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from google.adk.agents import BaseAgent
     from google.adk.runners import Runner
+
+    from people import Authenticate
 
 # URI advertised on the agent card describing the executor extension shipped
 # by ADK. Kept as a module-level constant so callers can override or extend
@@ -97,6 +100,7 @@ async def attach_a2a_routes(
     runner: Runner,
     task_store: TaskStore,
     rpc_path: str,
+    authenticate: Authenticate | None = None,
     capabilities: AgentCapabilities | None = None,
     agent_version: str | None = None,
     app_url: str | None = None,
@@ -105,7 +109,8 @@ async def attach_a2a_routes(
 
     Builds a dynamic agent card from ``agent`` and mounts the routes on ``app``.
     The ``runner`` should share the session/artifact/memory services with the
-    standard ADK path. ``capabilities``, ``agent_version``, and ``app_url``
+    standard ADK path. ``authenticate`` checks the person's token in each message; without
+    it, sign-in is off. ``capabilities``, ``agent_version``, and ``app_url``
     override their defaults (streaming + ADK extension, ``AGENT_VERSION``,
     ``APP_URL``). Call once per app — typically in a FastAPI ``lifespan``, since
     the card is built asynchronously; repeated calls register duplicate routes.
@@ -121,7 +126,8 @@ async def attach_a2a_routes(
         agent_version=resolved_agent_version,
     ).build()
 
-    request_handler = DefaultRequestHandler(
+    request_handler = SignedMessages(
+        authenticate,
         agent_executor=A2aAgentExecutor(runner=runner),
         task_store=task_store,
     )

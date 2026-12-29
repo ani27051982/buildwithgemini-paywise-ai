@@ -1,8 +1,10 @@
 """Unit tests for the chat proxy in frontend/main.py (A2A client faked)."""
 
+import asyncio
 import importlib
 import runpy
 import sys
+import time
 from typing import ClassVar
 
 import httpx
@@ -23,6 +25,9 @@ from a2a.types import (
 )
 from fastapi.testclient import TestClient
 
+from people import load_rules
+from tests.unit.realm import bearer
+
 RESOURCE = "projects/p1/locations/europe-west4/reasoningEngines/77"
 CARD = {
     "name": "paywise",
@@ -39,10 +44,12 @@ CARD = {
 class FakeCreds:
     def __init__(self):
         self.token = None
+        self.valid = False
         self.refreshes = 0
 
     def refresh(self, request):
         self.refreshes += 1
+        self.valid = True
         self.token = f"token-{self.refreshes}"
 
 
@@ -136,9 +143,9 @@ def chat(proxy, monkeypatch):
     monkeypatch.setattr(proxy, "ClientFactory", FakeFactory)
     client = TestClient(proxy.app)
 
-    def post(events, body):
+    def post(events, body, **kwargs):
         FakeFactory.events = events
-        return client.post("/chat", json=body)
+        return client.post("/api/chat", json=body, **kwargs)
 
     post.card_requests = card_requests
     return post
@@ -154,15 +161,13 @@ def test_module_configuration(proxy):
     assert proxy.test_scopes == [["https://www.googleapis.com/auth/cloud-platform"]]
 
 
-def test_auth_headers_refresh_the_token(proxy):
-    first = proxy._auth_headers()
-    second = proxy._auth_headers()
+def test_google_token_is_renewed_only_when_it_has_ended(proxy):
+    async def ask():
+        return (await proxy._google.headers())["Authorization"]
 
-    assert first == {
-        "Authorization": "Bearer token-1",
-        "Content-Type": "application/json",
-    }
-    assert second["Authorization"] == "Bearer token-2"
+    assert [asyncio.run(ask()), asyncio.run(ask())] == ["Bearer token-1"] * 2
+    proxy.test_creds.valid = False
+    assert asyncio.run(ask()) == "Bearer token-2"
 
 
 def test_extract_parts_keeps_text_a2ui_and_file_links(proxy):
@@ -183,7 +188,7 @@ def test_extract_parts_keeps_text_a2ui_and_file_links(proxy):
     ]
 
 
-def test_chat_streams_artifact_updates_and_remembers_context(proxy, chat):
+def test_chat_streams_artifact_updates_and_names_the_conversation(proxy, chat):
     events = [
         "ignored non-tuple event",
         (make_task("ctx-42"), None),
@@ -191,34 +196,34 @@ def test_chat_streams_artifact_updates_and_remembers_context(proxy, chat):
         (None, artifact_event([a2ui({"surfaceUpdate": {"components": []}})])),
     ]
 
-    response = chat(events, {"message": "show bills", "user_id": "alice"})
+    response = chat(events, {"message": "show bills"})
 
     assert response.status_code == 200
     assert response.json() == {
         "parts": [
             {"kind": "text", "text": "Your bills:"},
             {"kind": "a2ui", "data": {"surfaceUpdate": {"components": []}}},
-        ]
+        ],
+        "conversation": "ctx-42",
     }
     (a2a_client,) = FakeFactory.clients
     (msg,) = a2a_client.sent
     assert msg.parts[0].root.text == "show bills"
-    assert msg.context_id is None
+    assert msg.context_id is None and msg.metadata is None
     assert a2a_client.card.url == proxy.A2A_BASE
-    assert proxy._contexts["alice"] == "ctx-42"
     (config,) = FakeFactory.configs
     assert [t.value for t in config.supported_transports] == ["JSONRPC", "HTTP+JSON"]
     (card_request,) = chat.card_requests
     assert str(card_request.url) == proxy.A2A_CARD_URL
     assert card_request.headers["Authorization"] == "Bearer token-1"
 
-    # The next turn reuses the context and the cached agent card.
-    chat([], {"message": "and now?", "user_id": "alice"})
+    # The next turn names the conversation, and the agent card is kept.
+    chat([], {"message": "and now?", "conversation": "ctx-42"})
     assert FakeFactory.clients[1].sent[0].context_id == "ctx-42"
     assert len(chat.card_requests) == 1
 
 
-def test_chat_falls_back_to_final_task_artifacts(proxy, chat):
+def test_chat_falls_back_to_final_task_artifacts(chat):
     final = make_task(
         context_id="",
         artifacts=[Artifact(artifact_id="a", parts=[text("Paid inv_101.")])],
@@ -226,27 +231,35 @@ def test_chat_falls_back_to_final_task_artifacts(proxy, chat):
 
     response = chat([(final, None)], {"message": "pay inv_101"})
 
-    assert response.json() == {"parts": [{"kind": "text", "text": "Paid inv_101."}]}
-    assert "web-user" not in proxy._contexts
+    assert response.json() == {
+        "parts": [{"kind": "text", "text": "Paid inv_101."}],
+        "conversation": None,
+    }
 
 
-def test_messages_without_an_id_never_share_a_conversation(proxy, chat):
-    first_visitor = [(make_task("ctx-first"), artifact_event([text("My salary...")]))]
-
-    chat(first_visitor, {"message": "remember my salary"})
+def test_messages_without_a_conversation_start_a_new_one(chat):
+    chat([(make_task("ctx-first"), None)], {"message": "remember my salary"})
     chat([], {"message": "what did I tell you?"})
 
     assert FakeFactory.clients[1].sent[0].context_id is None
-    assert proxy._contexts == {}
 
 
-def test_oldest_conversations_are_dropped_at_the_limit(proxy, chat, monkeypatch):
-    monkeypatch.setattr(proxy, "_MAX_CONTEXTS", 2)
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"message": ""},
+        {"message": "x" * 4001},
+        {"message": "hi", "conversation": "../else"},
+    ],
+)
+def test_messages_that_are_empty_or_too_long_are_refused(chat, body):
+    response = chat([], body)
 
-    for user in ("a", "b", "a", "c"):
-        chat([(make_task(f"ctx-{user}"), None)], {"message": "hi", "user_id": user})
-
-    assert list(proxy._contexts) == ["a", "c"]
+    assert response.status_code == 422
+    assert response.json() == {"detail": "A message can have 1 to 4,000 characters."}
+    assert FakeFactory.clients == []
+    assert chat([], {"message": "x" * 4000}).status_code == 200
 
 
 def test_a_failed_turn_shows_the_reason(proxy, chat):
@@ -267,31 +280,15 @@ def test_a_failed_turn_shows_the_reason(proxy, chat):
     assert without["parts"][1]["text"] == "no reason was given."
 
 
-def test_chat_without_a_reply(proxy, chat):
-    response = chat([(make_task(artifacts=None), None)], {})
+def test_chat_without_a_reply(chat):
+    response = chat([(make_task(artifacts=None), None)], {"message": "hi"})
 
-    assert response.json() == {
-        "parts": [{"kind": "text", "text": "(The agent didn't return a reply.)"}]
-    }
-    assert FakeFactory.clients[0].sent[0].parts[0].root.text == ""
-
-
-def test_errors_are_returned_as_chat_text(proxy, monkeypatch):
-    def broken_headers():
-        raise RuntimeError("credentials expired")
-
-    monkeypatch.setattr(proxy, "_auth_headers", broken_headers)
-    client = TestClient(proxy.app, raise_server_exceptions=False)
-
-    response = client.post("/chat", json={"message": "hi"})
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "parts": [{"kind": "text", "text": "Error: RuntimeError: credentials expired"}]
-    }
+    assert response.json()["parts"] == [
+        {"kind": "text", "text": "(The agent didn't return a reply.)"}
+    ]
 
 
-def test_card_fetch_failure_is_reported(proxy, monkeypatch):
+def test_an_agent_that_is_away_is_an_error_without_internals(proxy, monkeypatch, caplog):
     real_client = httpx.AsyncClient
     monkeypatch.setattr(
         proxy.httpx,
@@ -300,12 +297,146 @@ def test_card_fetch_failure_is_reported(proxy, monkeypatch):
             transport=httpx.MockTransport(lambda r: httpx.Response(403)), **kw
         ),
     )
-    client = TestClient(proxy.app, raise_server_exceptions=False)
+    client = TestClient(proxy.app)
 
-    body = client.post("/chat", json={"message": "hi"}).json()
+    answers = [client.post("/api/chat", json={"message": "hi"}) for _ in range(12)]
 
-    assert body["parts"][0]["text"].startswith("Error: HTTPStatusError:")
+    assert answers[0].status_code == 502
+    assert answers[0].json() == {"detail": proxy.AWAY}
+    assert "403" in caplog.text  # the reason is in the log
     assert proxy._card is None
+    # After ten failures nobody waits for the agent for a while.
+    assert [a.status_code for a in answers[9:]] == [502, 503, 503]
+    assert answers[-1].headers["Retry-After"] == "10"
+
+
+# --- sign-in ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def signed_chat(signed_in, chat, proxy):
+    """The same page behind the gateway: no /api, and a token with each request."""
+
+    def request(method, path, token=None, **kwargs):
+        headers = bearer(token) if token else {}
+        FakeFactory.events = [(make_task(), artifact_event([text("ok")]))]
+        return TestClient(proxy.app).request(method, path, headers=headers, **kwargs)
+
+    return request
+
+
+ROUTES = {
+    "GET /healthz": {},
+    "GET /me": {},
+    "POST /chat": {"json": {"message": "hi"}},
+    "GET /receipts/{name}": {},
+}
+
+
+@pytest.mark.parametrize("route", load_rules("page"))
+def test_every_route_with_every_role(signed_in, signed_chat, route):
+    rule = load_rules("page")[route]
+    kwargs = ROUTES[route]
+    method, path = route.split()
+    late = signed_in.person("ada", "member", exp=int(time.time()) - 60)
+    other = signed_in.person("ada", "member", aud="order-saga-api")
+    let_in = {200, 404}  # 404: there is no such receipt
+
+    for token in (None, "not-a-token", late, other):
+        status = signed_chat(method, path, token, **kwargs).status_code
+        assert status == (200 if rule.open else 401), (route, token)
+    newcomer = signed_chat(method, path, signed_in.person("nora"), **kwargs).status_code
+    assert newcomer == (403 if rule.roles else 200)
+    member = signed_chat(method, path, signed_in.person("ada", "member"), **kwargs)
+    assert member.status_code in let_in
+
+
+def test_a_route_that_is_missing_in_the_table_stops_the_start(proxy, monkeypatch):
+    proxy.require_every_route()
+    monkeypatch.setattr(proxy, "RULES", {})
+    with pytest.raises(RuntimeError, match=r"has no line in permissions\.json"):
+        proxy.require_every_route()
+
+
+def test_the_token_goes_to_the_agent_with_the_message(signed_in, signed_chat):
+    from app.app_utils.signed import TOKEN
+
+    ada = signed_in.person("ada", "member")
+    assert signed_chat("POST", "/chat", ada, json={"message": "hi"}).status_code == 200
+
+    (msg,) = FakeFactory.clients[0].sent
+    assert msg.metadata == {TOKEN: ada}
+
+
+def test_me(signed_in, signed_chat):
+    assert signed_chat("GET", "/me", signed_in.person("ada", "member")).json() == {
+        "id": "ada",
+        "name": "ada Test",
+        "roles": ["member"],
+        "signIn": True,
+    }
+
+
+def test_while_keycloak_is_away_nobody_new_gets_in(signed_in, signed_chat):
+    signed_in.away = True
+    answer = signed_chat("GET", "/me", signed_in.person("ada", "member"))
+    assert answer.status_code == 503
+    assert answer.json()["detail"].startswith("Sign-in is not available")
+
+
+def test_without_sign_in_only_this_computer_gets_an_answer(proxy):
+    here = TestClient(proxy.app, client=("127.0.0.1", 5000)).get("/api/me")
+    assert here.json()["signIn"] is False
+    neighbor = TestClient(proxy.app, client=("192.168.1.20", 5000)).get("/api/me")
+    assert neighbor.status_code == 403
+
+
+def test_the_page_does_not_start_in_the_cloud_without_sign_in(monkeypatch):
+    monkeypatch.setenv("K_SERVICE", "paywise-page")
+    monkeypatch.delitem(sys.modules, "frontend.main", raising=False)
+    with pytest.raises(ValueError, match="starts only with sign-in"):
+        importlib.import_module("frontend.main")
+
+
+def test_an_agent_on_this_computer_needs_no_google_account(monkeypatch):
+    monkeypatch.setattr("google.auth.default", lambda *a, **k: pytest.fail("no Google here"))
+    monkeypatch.setenv("AGENT_URL", "http://127.0.0.1:8000/a2a/app")
+    monkeypatch.delitem(sys.modules, "frontend.main", raising=False)
+
+    module = importlib.import_module("frontend.main")
+
+    assert module.A2A_CARD_URL == "http://127.0.0.1:8000/a2a/app/.well-known/agent-card.json"
+    assert module._google is None
+
+
+# --- receipts --------------------------------------------------------------------------
+
+RECEIPT = "receipt_20261229_101112_" + "0" * 32 + ".png"
+
+
+def test_a_receipt_leads_to_a_link_for_its_owner_only(signed_in, signed_chat, monkeypatch):
+    asked = []
+
+    class FakeReceipts:
+        def __init__(self, bucket):
+            asked.append(bucket)
+
+        def link(self, person, name):
+            return f"https://storage.example/{name}?signed" if person == "ada" else None
+
+    monkeypatch.setattr("frontend.main.Receipts", FakeReceipts)
+    monkeypatch.setenv("RECEIPTS_BUCKET", "receipts-of-all")
+    ada, bob = (signed_in.person(name, "member") for name in ("ada", "bob"))
+
+    hers = signed_chat("GET", f"/receipts/{RECEIPT}", ada, follow_redirects=False)
+    his = signed_chat("GET", f"/receipts/{RECEIPT}", bob, follow_redirects=False)
+
+    assert hers.status_code == 302
+    assert hers.headers["Location"] == f"https://storage.example/{RECEIPT}?signed"
+    assert hers.headers["Cache-Control"] == "no-store"
+    assert his.status_code == 404
+    assert his.json() == {"detail": "There is no such receipt"}
+    assert asked == ["receipts-of-all"]
 
 
 def test_static_chat_page_is_served(proxy):
@@ -314,16 +445,23 @@ def test_static_chat_page_is_served(proxy):
     assert response.status_code == 200
     assert "<html" in response.text.lower()
     assert '<script src="app.js"></script>' in response.text
+    assert "onclick" not in response.text  # the page's own rules forbid it
+    rules = response.headers["Content-Security-Policy"].split("; ")
+    assert "default-src 'self'" in rules
+    assert "img-src 'self' https://storage.googleapis.com" in rules
     script = TestClient(proxy.app).get("/app.js")
     assert script.status_code == 200
     assert "renderReply" in script.text
 
 
-def test_running_as_script_starts_uvicorn(proxy, monkeypatch):
+@pytest.mark.parametrize(("sign_in", "host"), [(False, "127.0.0.1"), (True, "0.0.0.0")])
+def test_running_as_script_starts_uvicorn(proxy, realm, monkeypatch, sign_in, host):
+    for name, value in realm.env.items() if sign_in else ():
+        monkeypatch.setenv(name, value)
     calls = []
     monkeypatch.setattr("uvicorn.run", lambda app, **kw: calls.append((app, kw)))
     monkeypatch.setenv("PORT", "9090")
 
     namespace = runpy.run_module("frontend.main", run_name="__main__")
 
-    assert calls == [(namespace["app"], {"host": "0.0.0.0", "port": 9090})]
+    assert calls == [(namespace["app"], {"host": host, "port": 9090})]

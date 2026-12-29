@@ -21,7 +21,7 @@ Implement agent logic in `app/`. Use `agents-cli playground` for interactive tes
 Start with 1-2 eval cases, run `agents-cli eval generate`, then `agents-cli eval grade`, iterate by making changes and rerunning both commands until satisfied. Expect 5-10+ iterations. Once you have a baseline, reach for `agents-cli eval compare` (regression diffs), `agents-cli eval analyze` (cluster failure modes), and `agents-cli eval optimize` (auto-tune prompts). See the **Evaluation Guide** for metrics, dataset schema, LLM-as-judge config, and common gotchas.
 
 ### Phase 4: Pre-Deployment Tests
-Run `uv run pytest tests/unit tests/integration` and `npm test`. The integration tests call the real model and need Google Cloud credentials; CI runs only `tests/unit` and the chat UI tests. Fix issues until all tests pass.
+Run `uv run pytest tests/unit tests/integration` and `npm test`. The integration tests call the real model and need Google Cloud credentials, so CI leaves them out. It also runs the sign-in gateway's tests and `tests/e2e`, which signs in with a browser on `docker compose up`. Fix issues until all tests pass.
 
 ### Phase 5: Deploy to Dev
 **Requires explicit human approval.** Run `agents-cli deploy` only after user confirms. See the **Deployment Guide** for details.

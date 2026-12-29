@@ -21,7 +21,6 @@ import logging
 import os
 import urllib.parse
 import urllib.request
-import uuid
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
@@ -35,16 +34,18 @@ from google.adk.code_executors import AgentEngineSandboxCodeExecutor
 from google.adk.models import Gemini
 from google.adk.tools import ToolContext
 from google.adk.tools.preload_memory_tool import PreloadMemoryTool
-from google.cloud import firestore, storage
 from google.genai import types
 
+from . import receipts, scripted
 from .a2ui_utils import a2ui_callback
+from .invoices import Invoices, invoices
 
-# Hardcoded project ID as required by Agent Platform (do NOT read from google.auth.default() or GOOGLE_CLOUD_PROJECT)
-PROJECT_ID = "qwiklabs-gcp-02-b75a471b60ce"
-BUCKET_NAME = "paywise-ai-public-qwiklabs-gcp-02-b75a471b60ce"
-AGENT_ENGINE_RESOURCE_NAME = (
-    "projects/323576501943/locations/us-central1/reasoningEngines/3834168020113031168"
+# A setting of its own: Agent Platform may give GOOGLE_CLOUD_PROJECT and google.auth.default()
+# another value. The defaults are the temporary lab project that PayWise was built in.
+PROJECT_ID = os.environ.get("PAYWISE_PROJECT", "qwiklabs-gcp-02-b75a471b60ce")
+AGENT_ENGINE_RESOURCE_NAME = os.environ.get(
+    "PAYWISE_SANDBOX_ENGINE",
+    "projects/323576501943/locations/us-central1/reasoningEngines/3834168020113031168",
 )
 
 os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
@@ -58,8 +59,8 @@ _NO_CENTS = frozenset(
 _THREE_DECIMALS = frozenset("BHD IQD JOD KWD LYD OMR TND".split())
 
 
-def _get_firestore_client() -> firestore.Client:
-    return firestore.Client(project=PROJECT_ID)
+def _store() -> Invoices:
+    return invoices(PROJECT_ID)
 
 
 def _invoice_id_error(invoice_id: str) -> str:
@@ -84,14 +85,10 @@ def _round_money(amount: Decimal, currency: str) -> Decimal:
     return amount.quantize(Decimal(1).scaleb(-_currency_decimals(currency)), ROUND_HALF_UP)
 
 
-def _new_media_filename(prefix: str, ext: str) -> str:
-    """Unique, unguessable name: the bucket is public and shared by all users."""
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"{prefix}_{timestamp}_{uuid.uuid4().hex}.{ext}"
-
-
-def list_invoices(status: str = "", category: str = "") -> str:
-    """Lists invoices from the Firestore database, optionally filtering by status or category.
+def list_invoices(
+    tool_context: ToolContext, status: str = "", category: str = ""
+) -> str:
+    """Lists the user's own invoices, optionally filtering by status or category.
 
     Args:
         status: Optional filter for status (e.g. 'pending' or 'paid').
@@ -100,20 +97,15 @@ def list_invoices(status: str = "", category: str = "") -> str:
     Returns:
         A JSON string containing the list of matching invoices.
     """
-    db = _get_firestore_client()
-    query = db.collection("invoices")
-    if status:
-        query = query.where("status", "==", status.lower())
-    if category:
-        query = query.where("category", "==", category)
-
-    docs = query.stream()
-    results = [doc.to_dict() for doc in docs]
+    wanted = {"status": status.lower(), "category": category}
+    results = _store().find(
+        tool_context.user_id, **{field: value for field, value in wanted.items() if value}
+    )
     return json.dumps(results, indent=2)
 
 
-def get_invoice(invoice_id: str) -> str:
-    """Gets details for a specific invoice by its ID.
+def get_invoice(invoice_id: str, tool_context: ToolContext) -> str:
+    """Gets details for one of the user's own invoices by its ID.
 
     Args:
         invoice_id: The ID of the invoice (e.g. 'inv_101').
@@ -123,16 +115,15 @@ def get_invoice(invoice_id: str) -> str:
     """
     if error := _invoice_id_error(invoice_id):
         return error
-    db = _get_firestore_client()
-    doc_ref = db.collection("invoices").document(invoice_id)
-    doc = doc_ref.get()
-    if doc.exists:
-        return json.dumps(doc.to_dict(), indent=2)
-    return f"Invoice {invoice_id} not found."
+    invoice = _store().get(tool_context.user_id, invoice_id)
+    if invoice is None:
+        return f"Invoice {invoice_id} not found."
+    return json.dumps(invoice, indent=2)
 
 
 def create_or_update_invoice(
     invoice_id: str,
+    tool_context: ToolContext,
     vendor: str | None = None,
     amount: float | None = None,
     status: str | None = None,
@@ -141,7 +132,7 @@ def create_or_update_invoice(
     recurring: bool | None = None,
     due_date: str | None = None,
 ) -> str:
-    """Creates an invoice in the Firestore database, or updates an existing one.
+    """Creates an invoice of the user, or updates an existing one.
 
     When the invoice already exists, only the fields you pass are changed; all
     others keep their stored value. A new invoice needs at least vendor and amount.
@@ -177,14 +168,13 @@ def create_or_update_invoice(
     }
     changes = {field: value for field, value in given.items() if value is not None}
 
-    db = _get_firestore_client()
-    doc_ref = db.collection("invoices").document(invoice_id)
-    doc = doc_ref.get()
-    if doc.exists:
+    store, person = _store(), tool_context.user_id
+    stored = store.get(person, invoice_id)
+    if stored is not None:
         if not changes:
             return f"Nothing to change on invoice {invoice_id}."
-        doc_ref.update(changes)
-        invoice_data = {**doc.to_dict(), **changes}
+        store.change(person, invoice_id, changes)
+        invoice_data = {**stored, **changes}
     else:
         if vendor is None or amount is None:
             return f"Invoice {invoice_id} does not exist yet: a new invoice needs a vendor and an amount."
@@ -197,14 +187,14 @@ def create_or_update_invoice(
             "due_date": "",
             **changes,
         }
-        doc_ref.set(invoice_data)
+        store.put(person, invoice_id, invoice_data)
 
     saved_amount = float(invoice_data.get("amount") or 0)
     return f"Successfully saved invoice {invoice_id} for {invoice_data.get('vendor', 'Unknown')} (${saved_amount:.2f})."
 
 
-def pay_invoice(invoice_id: str) -> str:
-    """Marks an invoice as paid in the Firestore database.
+def pay_invoice(invoice_id: str, tool_context: ToolContext) -> str:
+    """Marks one of the user's own invoices as paid. No money moves.
 
     Args:
         invoice_id: The ID of the invoice to pay (e.g. 'inv_101').
@@ -214,18 +204,17 @@ def pay_invoice(invoice_id: str) -> str:
     """
     if error := _invoice_id_error(invoice_id):
         return error
-    db = _get_firestore_client()
-    doc_ref = db.collection("invoices").document(invoice_id)
-    doc = doc_ref.get()
-    if not doc.exists:
+    store, person = _store(), tool_context.user_id
+    invoice = store.get(person, invoice_id)
+    if invoice is None:
         return f"Invoice {invoice_id} not found."
 
-    doc_ref.update({"status": "paid"})
-    return f"Invoice {invoice_id} for {doc.to_dict().get('vendor', 'Unknown')} has been marked as PAID."
+    store.change(person, invoice_id, {"status": "paid"})
+    return f"Invoice {invoice_id} for {invoice.get('vendor', 'Unknown')} has been marked as PAID."
 
 
-def analyze_subscriptions(threshold: float = 20.0) -> str:
-    """Analyzes active recurring subscriptions from Firestore and flags items exceeding a price threshold.
+def analyze_subscriptions(tool_context: ToolContext, threshold: float = 20.0) -> str:
+    """Analyzes the user's active recurring subscriptions and flags items exceeding a price threshold.
 
     Args:
         threshold: The cost threshold in USD to flag high-cost recurring subscriptions (default is 20.0).
@@ -233,15 +222,11 @@ def analyze_subscriptions(threshold: float = 20.0) -> str:
     Returns:
         A JSON string summarizing recurring subscriptions, flagged items over the threshold, and total monthly spend.
     """
-    db = _get_firestore_client()
-    docs = db.collection("invoices").where("recurring", "==", True).stream()
-
     subscriptions = []
     flagged = []
     total_spend = Decimal(0)  # exact cents, no float drift
 
-    for doc in docs:
-        data = doc.to_dict()
+    for data in _store().find(tool_context.user_id, recurring=True):
         subscriptions.append(data)
         amount = float(data.get("amount", 0.0))
         total_spend += Decimal(str(amount))
@@ -408,19 +393,34 @@ def find_nearby_places(
         return f"Failed to search nearby places: {str(e)}"
 
 
+async def _keep(
+    tool_context: ToolContext, name: str, part: types.Part, data: bytes, mime_type: str
+) -> str:
+    """Keeps a picture or video for this person and tells the model where it is."""
+    await tool_context.save_artifact(name, part)  # for the dev UI's Artifacts panel
+    if not receipts.bucket_name():
+        return "It is in the Artifacts panel. There is no address to show it from."
+    address = await asyncio.to_thread(
+        receipts.save, PROJECT_ID, tool_context.user_id, name, data, mime_type
+    )
+    return f"Address: {address}"
+
+
 async def generate_payment_receipt_image(description: str, tool_context: ToolContext) -> str:
-    """Generates a visual payment receipt image for an expense or invoice using gemini-3.1-flash-lite-image in global region, saves it as a Playground artifact, and uploads it to public Cloud Storage.
+    """Generates a visual payment receipt image for an expense or invoice and keeps it privately for the user.
 
     Args:
         description: Description of the payment or receipt to generate (e.g., 'Acme Corp SaaS invoice payment receipt of $250').
 
     Returns:
-        The public HTTPS URL of the uploaded image in Cloud Storage.
+        The address of the picture on this site, which only the user can open.
     """
-    client = genai.Client(vertexai=True, project=PROJECT_ID, location="global")
     prompt = f"Generate a clean, high-quality professional digital payment receipt graphic for: {description}"
 
     try:
+        client = scripted.client() or genai.Client(
+            vertexai=True, project=PROJECT_ID, location="global"
+        )
         # In a thread: the call takes seconds and would block all other chats.
         response = await asyncio.to_thread(
             client.models.generate_content,
@@ -442,39 +442,33 @@ async def generate_payment_receipt_image(description: str, tool_context: ToolCon
 
         mime_type = image_part.inline_data.mime_type or "image/png"
         ext = "png" if "png" in mime_type else "jpg"
-        filename = _new_media_filename("receipt", ext)
-
-        # 1. Save artifact to Playground's Artifacts panel via ToolContext
-        await tool_context.save_artifact(filename, image_part)
-
-        # 2. Upload image bytes directly to public GCS bucket (no local file writing)
-        image_bytes = image_part.inline_data.data
-        storage_client = storage.Client(project=PROJECT_ID)
-        bucket = storage_client.bucket(BUCKET_NAME)
-        blob = bucket.blob(filename)
-        await asyncio.to_thread(
-            blob.upload_from_string, image_bytes, content_type=mime_type
+        where = await _keep(
+            tool_context,
+            receipts.new_name("receipt", ext),
+            image_part,
+            image_part.inline_data.data,
+            mime_type,
         )
-
-        public_url = f"https://storage.googleapis.com/{BUCKET_NAME}/{filename}"
-        return f"Successfully generated receipt image! Public URL: {public_url}"
+        return f"Successfully generated receipt image! {where}"
     except Exception as e:
         return f"Error generating receipt image: {str(e)}"
 
 
 async def generate_payment_summary_video(description: str, tool_context: ToolContext) -> str:
-    """Generates a short video for a payment summary or financial item using gemini-omni-flash-preview in global region, saves it as a Playground artifact, and uploads it to public Cloud Storage.
+    """Generates a short video for a payment summary or financial item and keeps it privately for the user.
 
     Args:
         description: Description of the video to generate for PayWise AI (e.g., 'A 3-second motion graphic showing an invoice payment checkmark confirmation').
 
     Returns:
-        The public HTTPS URL of the uploaded video in Cloud Storage.
+        The address of the video on this site, which only the user can open.
     """
-    client = genai.Client(vertexai=True, project=PROJECT_ID, location="global")
     prompt = f"A short video motion graphic for PayWise AI: {description}"
 
     try:
+        client = scripted.client() or genai.Client(
+            vertexai=True, project=PROJECT_ID, location="global"
+        )
         # In a thread: the call can take minutes and would block all other chats.
         interaction = await asyncio.to_thread(
             client.interactions.create,
@@ -492,22 +486,14 @@ async def generate_payment_summary_video(description: str, tool_context: ToolCon
             video_bytes = data
 
         mime_type = getattr(interaction.output_video, "mime_type", None) or "video/mp4"
-        filename = _new_media_filename("payment_summary", "mp4")
-
-        # 1. Save artifact to Playground's Artifacts panel via ToolContext
-        video_part = types.Part.from_bytes(data=video_bytes, mime_type=mime_type)
-        await tool_context.save_artifact(filename, video_part)
-
-        # 2. Upload video bytes directly to public GCS bucket (no local file writing)
-        storage_client = storage.Client(project=PROJECT_ID)
-        bucket = storage_client.bucket(BUCKET_NAME)
-        blob = bucket.blob(filename)
-        await asyncio.to_thread(
-            blob.upload_from_string, video_bytes, content_type=mime_type
+        where = await _keep(
+            tool_context,
+            receipts.new_name("payment_summary", "mp4"),
+            types.Part.from_bytes(data=video_bytes, mime_type=mime_type),
+            video_bytes,
+            mime_type,
         )
-
-        public_url = f"https://storage.googleapis.com/{BUCKET_NAME}/{filename}"
-        return f"Successfully generated payment summary video! Public URL: {public_url}"
+        return f"Successfully generated payment summary video! {where}"
     except Exception as e:
         return f"Error generating payment summary video: {str(e)}"
 
@@ -576,17 +562,17 @@ instruction = schema_manager.generate_system_prompt(
         "Use ONLY these components: Card, Column, Row, Text, and Image. Do not use "
         "Table or Heading (unsupported), or Buttons, actions, or forms (they do "
         "nothing in adk web). "
-        "You may include one Image component, but only when you have a public https "
-        "URL for the image (for example the URL an image tool returns after uploading "
-        "to a public bucket). Set the Image url to that exact https link, for example "
-        '{"Image": {"url": {"literalString": "https://..."}}}. Never point an '
-        "Image at a bare filename, an artifact name, or a non-http(s) path. If you do "
-        "not have a public URL, add a short Text line noting the image instead. "
+        "You may include one Image component, but only with an address that an image "
+        "tool returned, which starts with /api/receipts/. Set the Image url to exactly "
+        "that address, for example "
+        '{"Image": {"url": {"literalString": "/api/receipts/..."}}}. Never point an '
+        "Image anywhere else. If you have no such address, add a short Text line noting "
+        "the image instead. Give the address of a video in a Text line. "
         "No markdown in text; use the usageHint property ('h1', 'h2', 'body') for "
         "headings and emphasis. "
         "Output ONLY the raw A2UI JSON array — no prose, and never wrap it in "
         "<a2a_datapart_json> tags or 'kind'/'data'/'metadata' objects. "
-        "You have access to a Firestore database of invoices and subscriptions via tools: list_invoices, get_invoice, create_or_update_invoice, pay_invoice, analyze_subscriptions. "
+        "You have access to the user's own invoices and subscriptions, and to nobody else's, via tools: list_invoices, get_invoice, create_or_update_invoice, pay_invoice, analyze_subscriptions. "
         "You also have access to daily foreign exchange rates via convert_currency, geocoding via geocode_address, nearby place search via find_nearby_places, and receipt image generation via generate_payment_receipt_image. "
         "You have Agent Platform Python code execution enabled via AgentEngineSandboxCodeExecutor to safely run Python scripts and perform complex calculations or data analysis. "
         "You remember user allergies, health/dietary restrictions, payment preferences, and personal facts across sessions. "
@@ -603,7 +589,8 @@ instruction = schema_manager.generate_system_prompt(
 
 root_agent = Agent(
     name="root_agent",
-    model=Gemini(
+    model=scripted.model()
+    or Gemini(
         model="gemini-flash-latest",
         retry_options=types.HttpRetryOptions(attempts=3),
     ),

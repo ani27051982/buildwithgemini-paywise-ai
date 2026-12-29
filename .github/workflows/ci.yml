@@ -27,13 +27,13 @@ jobs:
         run: uv sync --frozen --dev
 
       - name: Lint with ruff
-        run: uvx ruff check app frontend tests
+        run: uvx ruff check app frontend people scripts tests
 
       - name: Run unit tests with coverage
         run: uv run pytest tests/unit -v --cov --cov-report=term-missing --cov-report=xml:coverage.xml
 
-      - name: Coverage gate (90%) and badge
-        run: python3 .github/scripts/coverage_badge.py --report coverage.xml --name coverage-python --label "python coverage" --fail-under 90
+      - name: Coverage gate (99%) and badge
+        run: python3 .github/scripts/coverage_badge.py --report coverage.xml --name coverage-python --label "python coverage" --fail-under 99
 
       - name: Publish coverage badge
         run: bash .github/scripts/publish_coverage_badges.sh
@@ -59,10 +59,82 @@ jobs:
       - name: Run chat UI tests with coverage
         run: npm run test:coverage
 
-      - name: Coverage gate (90%) and badge
-        run: python3 .github/scripts/coverage_badge.py --report coverage-web/lcov.info --name coverage-web --label "web ui coverage" --fail-under 90
+      - name: Coverage gate (99%) and badge
+        run: python3 .github/scripts/coverage_badge.py --report coverage-web/lcov.info --name coverage-web --label "web ui coverage" --fail-under 99
 
       - name: Publish coverage badge
         run: bash .github/scripts/publish_coverage_badges.sh
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+  gateway:
+    name: Sign-in gateway (sign-in/gateway)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: sign-in/gateway/pom.xml
+
+      - name: Tests with a real Redis and Keycloak, and the 99% coverage gate
+        run: mvn -B verify
+        working-directory: sign-in/gateway
+
+      - name: The realm files
+        run: |
+          (cd sign-in/gateway/keycloak && python3 -m unittest -v test_make_realm.py)
+          python3 sign-in/gateway/keycloak/make_realm.py sign-in/sign-in.json --check
+          python3 sign-in/gateway/keycloak/make_realm.py sign-in/gateway/src/test/resources/realm/sign-in.json --check
+
+      - name: Build the image of Keycloak for the cloud
+        run: docker build -t paywise-keycloak:ci sign-in/gateway/keycloak
+
+  sign-in:
+    name: Sign-ins in a browser, on the whole stack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Start everything
+        run: docker compose up --build --detach --wait --wait-timeout 300 gateway
+
+      - name: Members, a newcomer, an invited person and a test system
+        run: |
+          python -m pip install -r tests/e2e/requirements.txt
+          python -m playwright install --with-deps chromium
+          python -m pytest tests/e2e -v
+
+      - name: The demo
+        run: python scripts/demo.py
+
+      - name: What the servers said
+        if: failure()
+        run: docker compose logs --tail 200
+
+  cloud:
+    name: Google Cloud setup (deployment/terraform/sign-in)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deployment/terraform/sign-in
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.14.3"
+
+      - name: Format, types and the plan's own tests
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false
+          terraform validate
+          terraform test

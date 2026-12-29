@@ -1,0 +1,17 @@
+{
+  "about": "Who may use which route. Routes that are not here do not exist while sign-in is on. Author: Animesh Kumar Dubey",
+  "roles": {
+    "member": "Sees and changes their own invoices, memories and receipts. No role can read those of someone else"
+  },
+  "page": [
+    {"route": "GET /healthz", "allow": "anyone"},
+    {"route": "GET /me", "allow": "signed-in"},
+    {"route": "POST /chat", "allow": ["member"]},
+    {"route": "GET /receipts/{name}", "allow": ["member"]}
+  ],
+  "agent": [
+    {"route": "GET /health", "allow": "anyone"},
+    {"route": "GET /a2a/app/.well-known/agent-card.json", "allow": "anyone"},
+    {"route": "POST /a2a/app", "allow": ["member"]}
+  ]
+}

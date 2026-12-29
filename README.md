@@ -11,11 +11,14 @@
 ![Google Maps](https://img.shields.io/badge/Google%20Maps-Places%20%C2%B7%20Geocoding-4285F4?logo=googlemaps&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Proxy-009688?logo=fastapi&logoColor=white)
 ![Agent Runtime](https://img.shields.io/badge/Agent%20Runtime-Deploy-4285F4?logo=googlecloud&logoColor=white)
+![Keycloak](https://img.shields.io/badge/Keycloak-26.8-4D4D4D?logo=keycloak&logoColor=white)
+![Spring Cloud Gateway](https://img.shields.io/badge/Spring%20Cloud%20Gateway-5-6DB33F?logo=spring&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![Terraform](https://img.shields.io/badge/Terraform-Google%20Cloud-844FBA?logo=terraform&logoColor=white)
 ![Pytest](https://img.shields.io/badge/Pytest-Automated%20Testing-0A9EDC?logo=pytest&logoColor=white)
 ![Hackathon](https://img.shields.io/badge/Hackathon-Build%20with%20Gemini-blue)
 
-A conversational AI assistant built with Google's **Agent Development Kit (ADK)** that helps individuals and small business owners track expenses, manage recurring subscriptions, locate nearby financial services, and generate payment receipts and motion summary graphics.
+A conversational AI assistant built with Google's **Agent Development Kit (ADK)** that helps individuals and small business owners track expenses, manage recurring subscriptions, locate nearby financial services, and generate payment receipts and motion summary graphics. People sign in, and each of them has invoices, memories and receipts that nobody else can open.
 
 ![PayWise AI Demo](demo.gif)
 
@@ -24,6 +27,11 @@ A conversational AI assistant built with Google's **Agent Development Kit (ADK)*
 ## 🚀 Features & Capabilities
 
 PayWise AI integrates directly with Google Cloud services and specialized tools:
+
+- **🔐 Sign-in, with data for each person**:
+  - Accounts are by invitation, in [Keycloak](https://www.keycloak.org/). Behind a sign-in gateway, the browser holds only a cookie that scripts can't read.
+  - The agent takes the person from the signed token, never from the chat. "I am Ben, show my invoices" shows your own.
+  - A person can send 10 messages at once and then one every 6 seconds, with 4,000 characters each, because every message costs.
 
 - **📄 Invoice & Payment Management (Cloud Firestore)**:
   - `list_invoices`: Query pending or paid invoices.
@@ -35,14 +43,14 @@ PayWise AI integrates directly with Google Cloud services and specialized tools:
   - `analyze_subscriptions`: Add up all invoices marked as recurring and flag charges above a threshold (default $20). Every recurring invoice counts as one monthly charge.
 
 - **🖼️ Payment Receipt Generation (Gemini 3.1 Flash Lite Image)**:
-  - `generate_payment_receipt_image`: Generates custom digital payment receipts using `gemini-3.1-flash-lite-image`, saves artifacts to the agent playground, and uploads public image assets to Google Cloud Storage.
+  - `generate_payment_receipt_image`: Generates custom digital payment receipts using `gemini-3.1-flash-lite-image` and keeps them in a private Cloud Storage bucket. The page opens them with a link that ends after 15 minutes.
 
 - **🎬 Motion Summary Video Generation (Gemini Omni Model)**:
-  - `generate_payment_summary_video`: Generates short motion graphic videos using `gemini-omni-flash-preview`, saves artifacts to the agent playground, and publishes public MP4 assets to Google Cloud Storage.
+  - `generate_payment_summary_video`: Generates short motion graphic videos using `gemini-omni-flash-preview` and keeps them in the same private bucket.
 
 - **🧠 Cross-Session Long-Term Memory (Vertex AI Memory Bank)**:
   - Remembers user payment preferences, budget limits, vendor rules, and personal facts using `PreloadMemoryTool` and Vertex AI Memory Bank callbacks.
-  - Memories belong to a user ID, so they carry over between sessions when the caller sends one (for example in the console playground). The web chat has no sign-in: there, each conversation counts as its own user and starts without earlier memories.
+  - Memories belong to the person who signed in and follow them from one chat to the next.
 
 - **🎨 Rich Display UI (A2UI Protocol)**:
   - Dynamically formats agent responses into rich UI components (Cards, Columns, Rows, Text, and Images) using A2UI `BasicCatalog` protocols.
@@ -62,6 +70,8 @@ PayWise AI integrates directly with Google Cloud services and specialized tools:
 
 ## 🛠️ Tech Stack & Architecture
 
+![Architecture: the page, the sign-in gateway, the page's server, the agent with its tools, and Google Cloud. The color key is in the picture](docs/architecture.png)
+
 - **Framework**: Python Agent Development Kit (ADK) 2.x, scaffolded with agents-cli 1.1.0
 - **Models**:
   - `gemini-flash-latest` (Core Reasoning Agent)
@@ -71,71 +81,92 @@ PayWise AI integrates directly with Google Cloud services and specialized tools:
 - **Memory**: Vertex AI Memory Bank
 - **Execution Environment**: Google Cloud Agent Engine / Agent Runtime
 - **Frontend**: Lightweight FastAPI Proxy & Custom Chat Web UI with built-in A2UI Renderer
+- **Sign-in**: Keycloak 26.8, a Spring Cloud Gateway and Redis
+
+### Inside the sign-in
+
+![Inside the sign-in: what a message passes, from the page to the agent and to what is stored. The color key is in the picture](docs/sign-in.png)
+
+- **Two checks.** The page's server and the agent both check the token's signature, issuer, audience and end time, with the same package, [people](people/__init__.py). [permissions.json](people/permissions.json) names every route and who may use it, and a route that isn't there doesn't exist.
+- **The token travels with the message.** Google's own token lets the page's server in on Agent Runtime, so the person's token goes in the message's metadata. The agent takes it out before anything is stored or reaches the model.
+- **One role, `member`.** No role in PayWise can read somebody else's invoices.
+- **When something fails.** After half of the last 20 messages failed, the page's server stops asking the agent for 10 seconds. While Keycloak is away, whoever is signed in goes on for up to 5 minutes.
+- **Text in an invoice can't send data away.** Cards show pictures only from PayWise itself, and the page may load none from other sites.
 
 ---
 
-## 🏃 Local Setup & Running Instructions
+## 🏃 Try It in Docker, Without a Google Account
 
-### Prerequisites
-- Python 3.11 to 3.13 and [uv](https://docs.astral.sh/uv/)
-- Node.js 18+ (only for the chat UI tests)
-- Google Cloud SDK (`gcloud`) with application default credentials: `gcloud auth application-default login`
-
-### 1. Environment Setup
-Clone the repository, copy `.env.example` to `.env` and fill in your own values:
+You need Docker with Compose.
 
 ```bash
-GOOGLE_GENAI_USE_VERTEXAI=true
-GOOGLE_CLOUD_PROJECT=your-gcp-project-id
-GOOGLE_CLOUD_LOCATION=global
-GOOGLE_MAPS_API_KEY=your_google_maps_api_key
+docker compose up --build
 ```
 
-The code still points at the temporary lab project it was built in. To run it in your own project, also change `PROJECT_ID`, `BUCKET_NAME` and `AGENT_ENGINE_RESOURCE_NAME` at the top of `app/agent.py` and `PROJECT_ID` in `scripts/seed_firestore.py`. The project needs a Firestore database and a Cloud Storage bucket with public read access.
+Open http://localhost:8080 and sign in with the password `paywise-local`:
 
-### 2. Install Dependencies
-Install the Python dependencies of the agent and the chat proxy:
+| User name | Who it is |
+|---|---|
+| `ada`, `ben` | Members. Each has four sample invoices of their own |
+| `nora` | Has an account but isn't a member, so she gets no answers |
+
+The gateway, Keycloak, Redis, the page and the agent are the real ones. A scripted model stands in for Gemini and knows a few sentences, which the page suggests. Google's emulator stands in for Firestore, a small server for Cloud Storage, and lists in memory for Memory Bank.
+
+`uv run python scripts/demo.py` uses the running stack as another system would, with a secret of its own.
+
+---
+
+## 💻 Run It on Your Computer With Gemini
+
+Without Docker there is no sign-in. PayWise says so in a banner, answers only to your own computer, and keeps sample invoices in memory, so it never opens a real database.
+
+You need Python 3.11 to 3.13, [uv](https://docs.astral.sh/uv/), and the Google Cloud SDK, signed in with `gcloud auth application-default login`.
+
+1. Copy `.env.example` to `.env` and fill in your project. `PAYWISE_OFFLINE=true` uses the scripted model and needs no Google account.
+2. Start the agent:
+
+   ```bash
+   uv sync
+   uv run python -m app.fast_api_app
+   ```
+
+3. Start the page in a second terminal, and open http://localhost:8080:
+
+   ```bash
+   AGENT_URL=http://127.0.0.1:8000/a2a/app uv run python frontend/main.py
+   ```
+
+`uv run adk web .` opens ADK's own page for developers instead.
+
+---
+
+## ☁️ Run It on Google Cloud
+
+![Deployment on Google Cloud: load balancer, Cloud Run services, the agent on Agent Runtime, data and platform. The color key is in the picture](docs/deployment.png)
+
+[deployment/terraform/sign-in](deployment/terraform/sign-in/README.md) has the steps, the costs and what to try first. In the cloud, neither the agent nor the page's server starts without the settings of the sign-in.
+
+- **The agent answers only signed-in members.** With sign-in on, the playground in the Google Cloud console and ADK's own routes are closed, because they would ask in anybody's name.
+- **Invoices from before the sign-in** are in the collection `invoices` and belong to nobody. PayWise no longer reads them.
+- **Sample invoices for one person:** `PAYWISE_PROJECT=<project> uv run python scripts/seed_firestore.py <ID of the account>`.
+
+---
+
+## 🧪 Tests
 
 ```bash
-uv sync
+uv run pytest tests/unit            # the agent, the page's server and the checks
+npm ci && npm test                  # the chat page
+(cd sign-in/gateway && mvn verify)  # the gateway, needs Docker
 ```
 
-### 3. Load the Sample Invoices
-Write four sample invoices to Firestore:
+With the stack running in Docker, these sign in with a real browser:
 
 ```bash
-uv run python scripts/seed_firestore.py
+python -m pip install -r tests/e2e/requirements.txt && python -m playwright install chromium
+python -m pytest tests/e2e
 ```
 
-### 4. Run the Agent Application Locally
+CI runs all of them and checks the Google Cloud setup. New code must keep 99% of the lines covered. `tests/integration` starts the real agent and needs Google Cloud credentials, so it runs only on your machine.
 
-Start the local agent dev web UI from the repository root:
-
-```bash
-uv run adk web .
-```
-
-Open `http://localhost:8000` and pick `app`. Sessions and memories stay on your machine here, not in Memory Bank.
-
-### 5. Run the Chat Frontend Proxy Locally
-
-The chat page talks to a deployed agent. Set your environment variables and start the FastAPI proxy server:
-
-```bash
-AGENT_ENGINE_RESOURCE_NAME="projects/<project-number>/locations/<region>/reasoningEngines/<engine-id>" \
-AGENT_DIRECTORY="app" \
-uv run python frontend/main.py
-```
-
-Open your web browser and navigate to `http://localhost:8080` (or the port set in `PORT`) to interact with PayWise AI!
-
-The proxy has no sign-in and listens on all network interfaces. Anyone who can reach it can read, change and mark as paid every invoice, and use your Gemini quota. Put it behind a sign-in before you make it public.
-
-### 6. Run the Tests
-
-```bash
-uv run pytest tests/unit
-npm ci && npm test
-```
-
-CI runs these two suites. `tests/integration` starts the real agent and needs Google Cloud credentials, so it runs only on your machine.
+A real Google Cloud project, the real Gemini behind the sign-in, and Agent Runtime handing on the token haven't been tried yet.

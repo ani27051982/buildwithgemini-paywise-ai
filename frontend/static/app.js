@@ -2,20 +2,89 @@ const log = document.getElementById("log");
 const form = document.getElementById("form");
 const input = document.getElementById("input");
 
-// Random ID that ties this tab's messages to one conversation. The proxy keeps
-// the conversation under it, so it must not be guessable.
-function loadConversationId() {
-  const saved = sessionStorage.getItem("paywise-conversation");
-  if (saved) return saved;
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
-  sessionStorage.setItem("paywise-conversation", id);
-  return id;
-}
-const conversationId = loadConversationId();
+/* ----------------------------------------------------------------------------
+ * Who is signed in. The gateway keeps the tokens; this page only gets a cookie that scripts
+ * can't read. Without a gateway, on your own computer, there is no sign-in and a banner says so.
+ * -------------------------------------------------------------------------- */
+const gate = document.getElementById("gate");
+const gateText = document.getElementById("gate-text");
+const signInLink = document.getElementById("sign-in");
+const retry = document.getElementById("retry");
+const chat = document.getElementById("chat");
+const who = document.getElementById("who");
+const signOutButton = document.getElementById("sign-out");
+const notice = document.getElementById("notice");
 
-function sendExample(promptText) {
-  input.value = promptText;
-  form.dispatchEvent(new Event('submit', { cancelable: true }));
+// Each person has a conversation of their own in this tab. The agent names it with its first
+// reply and opens it for that person only.
+let conversationKey = "";
+
+/* What the page says in place of the chat. `offer` is the way on: "sign-in", "retry" or none. */
+function closeChat(text, offer) {
+  gateText.textContent = text;
+  signInLink.hidden = offer !== "sign-in";
+  retry.hidden = offer !== "retry";
+  chat.hidden = true;
+  gate.hidden = false;
+}
+
+async function openChat() {
+  let res, me;
+  try {
+    res = await fetch("/api/me");
+    me = await res.json();
+  } catch {
+    return closeChat("PayWise can't be reached right now.", "retry");
+  }
+  if (res.status === 401) return closeChat("Sign in to see your invoices.", "sign-in");
+  if (!res.ok) return closeChat(me.detail || "PayWise can't be reached right now.", "retry");
+  who.textContent = me.signIn ? me.name : "";
+  signOutButton.hidden = !me.signIn;
+  if (!me.roles.includes("member"))
+    return closeChat(`Welcome, ${me.name}. Your account isn't a member yet. Ask whoever invited you.`);
+  notice.hidden = me.signIn;
+  conversationKey = "paywise-conversation:" + me.id;
+  gate.hidden = true;
+  chat.hidden = false;
+  input.focus();
+}
+
+// The gateway answers a change only when its own cookie comes back in this header, which
+// another site can't do. Without a gateway there is no cookie and no header.
+function forgeryHeader() {
+  const token = /(?:^|; )XSRF-TOKEN=([^;]+)/.exec(document.cookie);
+  return token ? { "X-XSRF-TOKEN": token[1] } : {};
+}
+
+function forget() {   // nothing of one person stays for the next one
+  sessionStorage.clear();
+  log.textContent = "";
+  who.textContent = "";
+  signOutButton.hidden = true;
+}
+
+signOutButton.addEventListener("click", async () => {
+  let res, done;
+  try {
+    res = await fetch("/auth/sign-out", { method: "POST", headers: forgeryHeader() });
+    done = res.ok ? await res.json() : {};
+  } catch {
+    res = { ok: false };
+  }
+  // 401: the session had ended by itself.
+  if (!res.ok && res.status !== 401) { who.textContent = "Signing out did not work. Try again."; return; }
+  forget();
+  closeChat(done.signedOutEverywhere === false
+    ? "You are signed out here, but the sign-in page could not be told. On a shared computer, close the browser too."
+    : "You are signed out.", "sign-in");
+});
+retry.addEventListener("click", openChat);
+
+for (const chip of document.querySelectorAll(".example-chip")) {
+  chip.addEventListener("click", () => {
+    input.value = chip.dataset.say;
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+  });
 }
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -31,8 +100,27 @@ function bubble(who) {
  * A2UI mini-renderer (v0.8 Basic Catalog subset).
  * Renders Card / Column / Row / Text / Divider / List / Image / Icon.
  * Anything else falls back to plain text (see renderReply). All text goes in via
- * textContent and image URLs are validated, so agent output can't inject HTML.
+ * textContent and images are the person's own receipts, so agent output can't inject HTML
+ * or call another site.
  * -------------------------------------------------------------------------- */
+
+// Receipts live on this site, and the server checks whose they are. A picture from anywhere
+// else could carry what's in the chat to another site in its address, so it isn't loaded.
+const RECEIPT = /\/api\/receipts\/[\w.-]+\.(?:png|jpg|mp4)/;
+
+// Text, with the address of a receipt or video turned into a link that opens it.
+function textNode(tag, cls, text) {
+  const e = el(tag, cls);
+  let rest = text;
+  for (let found; (found = RECEIPT.exec(rest)); rest = rest.slice(found.index + found[0].length)) {
+    e.append(rest.slice(0, found.index));
+    const a = el("a", null, found[0].endsWith(".mp4") ? "Open the video" : "Open the receipt");
+    a.href = found[0]; a.target = "_blank"; a.rel = "noopener";
+    e.append(a);
+  }
+  e.append(rest);
+  return e;
+}
 
 // A "bound value" is usually {literalString: "..."}; we only support literals.
 function boundStr(v) {
@@ -77,18 +165,17 @@ function buildNode(id, comps, seen) {
       kids().forEach(n => d.appendChild(n)); return d;
     }
     case "Text": {
-      const t = el("div", "a2text");
+      const t = textNode("div", "a2text", boundStr(props.text));
       const hint = String(props.usageHint || "body").toLowerCase();
       if (["h1", "h2", "h3", "h4", "h5", "h6"].includes(hint)) t.classList.add("a2-" + hint);
       else if (hint === "caption") t.classList.add("a2-caption");
-      t.textContent = boundStr(props.text);
       return t;
     }
     case "Divider":
       return el("hr", "a2divider");
     case "Image": {
       const src = boundStr(props.url || props.src);
-      if (!/^https?:\/\//i.test(src)) return null;   // only allow safe URLs
+      if (RECEIPT.exec(src)?.[0] !== src) return null;
       const img = el("img", "a2img"); img.src = src; img.alt = boundStr(props.alt) || ""; return img;
     }
     case "Icon": {
@@ -136,7 +223,7 @@ function renderReply(b, parts) {
   const a2ui = parts.filter(p => p && p.kind === "a2ui" && p.data).map(p => p.data);
 
   const textStr = texts.join("\n").trim();
-  if (textStr) b.appendChild(el("div", null, textStr));
+  if (textStr) b.appendChild(textNode("div", null, textStr));
 
   if (a2ui.length) {
     b.classList.add("rich");
@@ -146,7 +233,8 @@ function renderReply(b, parts) {
   log.scrollTop = log.scrollHeight;
 }
 
-// The proxy returns { parts: [{kind:"text",text} | {kind:"a2ui",data}] }.
+// The server returns { parts: [{kind:"text",text} | {kind:"a2ui",data}], conversation }, or
+// { detail } with an error status. The gateway in front of it answers errors the same way.
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const text = input.value.trim();
@@ -154,17 +242,29 @@ form.addEventListener("submit", async (ev) => {
   bubble("user").textContent = text;
   input.value = "";
   const b = bubble("agent"); b.textContent = "…";
+  const conversation = sessionStorage.getItem(conversationKey) || undefined;
   try {
-    const res = await fetch("/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text, user_id: conversationId }) });
-    // Read as text first, then parse. If the proxy ever returns a non-JSON error
-    // page (e.g. a plain "Internal Server Error"), show that body instead of a
-    // cryptic "Unexpected token" JSON error.
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...forgeryHeader() },
+      body: JSON.stringify({ message: text, conversation }),
+    });
+    // Read as text first, then parse: a proxy on the way may answer with a page of its own.
     const raw = await res.text();
     let data;
-    try { data = JSON.parse(raw); }
-    catch { throw new Error(`Server returned non-JSON (HTTP ${res.status}). ${raw.slice(0, 300)}`); }
-    renderReply(b, data.parts || []);
+    try { data = JSON.parse(raw); } catch { data = {}; }
+    if (res.status === 401) {
+      b.textContent = "Your sign-in has ended. This message wasn't sent.";
+      input.value = text;
+      return closeChat("Your sign-in has ended.", "sign-in");
+    }
+    if (res.status === 429) throw new Error("That was a lot of messages. Wait a minute and try again.");
+    if (!res.ok || !data.parts) throw new Error(data.detail || `The server gave no answer (HTTP ${res.status}).`);
+    if (data.conversation) sessionStorage.setItem(conversationKey, data.conversation);
+    renderReply(b, data.parts);
   } catch (e) {
-    b.textContent = "Error: " + e.message;
+    b.textContent = e.message;
   }
 });
+
+openChat();

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import logging
 import os
 from collections.abc import AsyncIterator
 
@@ -24,24 +25,39 @@ from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
 from google.cloud import logging as google_cloud_logging
 
+from app import scripted
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
 from app.app_utils.reasoning_engine_adapter import (
     attach_reasoning_engine_routes,
 )
+from app.app_utils.signed import Door
 from app.app_utils.telemetry import (
     setup_agent_engine_telemetry,
     setup_telemetry,
 )
 from app.app_utils.typing import Feedback
+from people import SignIn, token_check
+
+
+class LocalLog:
+    """Takes the place of Cloud Logging where there is no Google account."""
+
+    def log_struct(self, info: dict, severity: str) -> None:
+        logging.getLogger(__name__).log(logging.getLevelName(severity), "%s", info)
+
 
 load_dotenv()
-setup_telemetry()
-# Must run before get_fast_api_app to set the tracer provider resource.
-setup_agent_engine_telemetry()
-_, project_id = google.auth.default()
-logging_client = google_cloud_logging.Client()
-logger = logging_client.logger(__name__)
+# In the cloud this stops the start when the settings of the sign-in are missing.
+sign_in = SignIn.from_env()
+if scripted.offline():
+    logger = LocalLog()
+else:
+    setup_telemetry()
+    # Must run before get_fast_api_app to set the tracer provider resource.
+    setup_agent_engine_telemetry()
+    google.auth.default()  # says at once when there are no credentials
+    logger = google_cloud_logging.Client().logger(__name__)
 allow_origins = (
     os.getenv("ALLOW_ORIGINS", "").split(",") if os.getenv("ALLOW_ORIGINS") else None
 )
@@ -73,6 +89,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runner=runner,
         task_store=InMemoryTaskStore(),
         rpc_path=f"/a2a/{adk_app.name}",
+        authenticate=token_check(sign_in) if sign_in else None,
     )
     yield
 
@@ -94,6 +111,7 @@ app.description = "API for interacting with the Agent simple-agent"
 # Proxy routes so the Vertex AI Console Playground (reasoning_engine SDK) can
 # talk to this agent alongside the native adk_api routes.
 attach_reasoning_engine_routes(app)
+app.add_middleware(Door, sign_in=sign_in is not None)
 
 
 @app.post("/feedback")
@@ -114,4 +132,5 @@ def collect_feedback(feedback: Feedback) -> dict[str, str]:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Without sign-in, only this computer gets an answer.
+    uvicorn.run(app, host="0.0.0.0" if sign_in else "127.0.0.1", port=8000)

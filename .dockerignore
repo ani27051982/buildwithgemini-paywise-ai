@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+**/__pycache__
+.env
+.coverage*
+coverage-web
+node_modules
+deployment
+docs
+sign-in
+tests
+*.gif
+*.mp4
